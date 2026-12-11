@@ -227,6 +227,7 @@ _selected_features = set(config.get('nativeFeatures') or [])
 # Selected features must actually be usable on a device: declare the permissions their plugins need.
 if _selected_features & {'localnotifications', 'push'}: names += ['android.permission.POST_NOTIFICATIONS', 'android.permission.VIBRATE']
 if 'haptics' in _selected_features: names.append('android.permission.VIBRATE')
+if 'playbilling' in _selected_features: names.append('com.android.vending.BILLING')
 if 'networkstatus' in _selected_features: names.append('android.permission.ACCESS_NETWORK_STATE')
 if manifest.exists(): add_permissions(manifest, sorted(set(names)))
 if 'BLUETOOTH_SCAN' in permissions and not ({'ACCESS_FINE_LOCATION','ACCESS_COARSE_LOCATION'} & permissions) and manifest.exists():

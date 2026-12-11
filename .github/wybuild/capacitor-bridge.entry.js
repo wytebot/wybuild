@@ -17,6 +17,7 @@ import { Keyboard } from '@capacitor/keyboard';
 import { PushNotifications } from '@capacitor/push-notifications';
 import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
 import { BiometricAuth } from '@aparajita/capacitor-biometric-auth';
+import { NativePurchases, PURCHASE_TYPE } from '@capgo/native-purchases';
 import { ActionSheet } from '@capacitor/action-sheet';
 import { Dialog } from '@capacitor/dialog';
 import { registerPlugin } from '@capacitor/core';
@@ -204,6 +205,15 @@ const native = {
   biometric: {
     available: () => safe(() => BiometricAuth.checkBiometry()),
     verify: (reason = 'Verify your identity') => safe(() => BiometricAuth.authenticate({ reason })),
+  },
+  // Google Play Billing (feature: playbilling). Thin wrapper over Play Billing; a purchase is only a CLIENT claim.
+  // Always verify the returned purchase token on your server with the Google Play Developer API before granting access.
+  playBilling: {
+    isSupported: () => safe(() => NativePurchases.isBillingSupported()),
+    products: (ids = [], type = 'inapp') => safe(() => NativePurchases.getProducts({ productIdentifiers: [].concat(ids).map(String), productType: type === 'subs' ? PURCHASE_TYPE.SUBS : PURCHASE_TYPE.INAPP })),
+    purchase: (productId, options = {}) => safe(() => NativePurchases.purchaseProduct({ productIdentifier: String(productId), productType: options.type === 'subs' ? PURCHASE_TYPE.SUBS : PURCHASE_TYPE.INAPP, ...(options.planId ? { planIdentifier: String(options.planId) } : {}), ...(options.accountToken ? { appAccountToken: String(options.accountToken) } : {}) })),
+    restore: () => safe(() => NativePurchases.restorePurchases()),
+    owned: () => safe(() => NativePurchases.getPurchases()),
   },
   clipboard: { read: () => safe(() => Clipboard.read()), write: (text) => safe(() => Clipboard.write({ string: String(text) })) },
   device: { info: () => safe(() => Device.getInfo()), id: () => safe(() => Device.getId()), battery: () => safe(() => Device.getBatteryInfo()) },
