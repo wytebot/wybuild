@@ -24,11 +24,73 @@ def add_permissions(path, names):
         insert.append('    <uses-feature android:name="android.hardware.microphone" android:required="false" />')
     if 'android.permission.ACCESS_FINE_LOCATION' in names and 'android.hardware.location.gps' not in txt:
         insert.append('    <uses-feature android:name="android.hardware.location.gps" android:required="false" />')
+    if any(p in names for p in ('android.permission.BLUETOOTH_CONNECT','android.permission.BLUETOOTH_SCAN')) and 'android.hardware.bluetooth' not in txt:
+        insert.append('    <uses-feature android:name="android.hardware.bluetooth" android:required="false" />')
+    if 'android.permission.NFC' in names and 'android.hardware.nfc' not in txt:
+        insert.append('    <uses-feature android:name="android.hardware.nfc" android:required="false" />')
     if insert:
         txt = txt.replace('<manifest', '<manifest', 1)
         pos = txt.find('>', txt.find('<manifest')) + 1
         txt = txt[:pos] + '\n' + '\n'.join(insert) + txt[pos:]
         path.write_text(txt, encoding='utf-8')
+
+# Manifest hardening: explicit exported flags, no general cleartext, and backup disabled by default.
+# Existing project values are inspected; an explicit loopback exception must be requested in WyBuild settings.
+if manifest.exists():
+    import xml.etree.ElementTree as ET
+    ET.register_namespace('android', 'http://schemas.android.com/apk/res/android')
+    ANDROID = '{http://schemas.android.com/apk/res/android}'
+    try:
+        tree = ET.parse(manifest); root = tree.getroot(); app = root.find('application')
+        if app is None: raise SystemExit('AndroidManifest.xml has no <application> element; restore a valid Android app manifest.')
+        allow_loopback = config.get('allowLoopbackCleartext') is True
+        nsc_name = app.get(ANDROID + 'networkSecurityConfig')
+        nsc_path = project / 'app/src/main/res/xml/wybuild_network_security_config.xml'
+        if nsc_name:
+            resolved = project / 'app/src/main/res/xml' / (nsc_name.rsplit('/',1)[-1] + '.xml') if nsc_name.startswith('@xml/') else None
+            if resolved and resolved.exists():
+                nsc_text = resolved.read_text(encoding='utf-8', errors='replace')
+                if 'cleartextTrafficPermitted="true"' in nsc_text:
+                    if re.search(r'<base-config[^>]*cleartextTrafficPermitted="true"', nsc_text):
+                        raise SystemExit('Existing networkSecurityConfig enables cleartext in base-config for all hosts. Use an HTTPS-only base-config and, only if needed, a separate loopback-only domain-config.')
+                    domains = re.findall(r'<domain[^>]*>([^<]+)</domain>', nsc_text)
+                    if not allow_loopback or not domains or any(d.strip().lower() not in {'localhost','127.0.0.1','10.0.2.2','::1'} for d in domains):
+                        raise SystemExit('Existing networkSecurityConfig enables cleartext outside an explicitly selected loopback-only policy. Remove cleartextTrafficPermitted=true or select the loopback-only exception and limit domains to localhost/127.0.0.1/10.0.2.2.')
+        else:
+            nsc_path.parent.mkdir(parents=True, exist_ok=True)
+            if allow_loopback:
+                nsc = """<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+  <base-config cleartextTrafficPermitted="false" />
+  <domain-config cleartextTrafficPermitted="true">
+    <domain includeSubdomains="false">localhost</domain>
+    <domain includeSubdomains="false">127.0.0.1</domain>
+    <domain includeSubdomains="false">10.0.2.2</domain>
+  </domain-config>
+</network-security-config>
+"""
+            else:
+                nsc = '<?xml version="1.0" encoding="utf-8"?>\n<network-security-config><base-config cleartextTrafficPermitted="false" /></network-security-config>\n'
+            nsc_path.write_text(nsc, encoding='utf-8')
+            app.set(ANDROID + 'networkSecurityConfig', '@xml/wybuild_network_security_config')
+            print('::notice::WyBuild patch: added HTTPS-only Android network security config' + (' with loopback-only exception' if allow_loopback else ''))
+        if app.get(ANDROID + 'usesCleartextTraffic') == 'true' and not allow_loopback:
+            raise SystemExit('AndroidManifest.xml enables usesCleartextTraffic=true. Remove it; standalone WyBuild apps require HTTPS unless the explicit loopback-only setting is enabled.')
+        app.set(ANDROID + 'usesCleartextTraffic', 'false')
+        app.set(ANDROID + 'allowBackup', 'true' if config.get('allowBackup') is True else 'false')
+        res_xml = project / 'app/src/main/res/xml'; res_xml.mkdir(parents=True, exist_ok=True)
+        if config.get('allowBackup') is not True:
+            (res_xml / 'wybuild_backup_rules.xml').write_text('<?xml version="1.0" encoding="utf-8"?>\n<full-backup-content><exclude domain="root" path="." /></full-backup-content>\n', encoding='utf-8')
+            (res_xml / 'wybuild_data_extraction_rules.xml').write_text('<?xml version="1.0" encoding="utf-8"?>\n<data-extraction-rules><cloud-backup disableIfNoEncryptionCapabilities="true"><exclude domain="root" path="." /></cloud-backup><device-transfer><exclude domain="root" path="." /></device-transfer></data-extraction-rules>\n', encoding='utf-8')
+            app.set(ANDROID + 'fullBackupContent', '@xml/wybuild_backup_rules')
+            app.set(ANDROID + 'dataExtractionRules', '@xml/wybuild_data_extraction_rules')
+        for tag in ('activity','activity-alias','service','receiver','provider'):
+            for component in app.findall(tag):
+                if component.get(ANDROID + 'exported') is None:
+                    component.set(ANDROID + 'exported', 'true' if component.find('intent-filter') is not None else 'false')
+        tree.write(manifest, encoding='utf-8', xml_declaration=True)
+    except ET.ParseError as exc:
+        raise SystemExit(f'AndroidManifest.xml is not valid XML: {exc}')
 
 permissions = set(config.get('androidPermissions') or [])
 if config.get('enableNotifications') or any(f in (config.get('nativeFeatures') or []) for f in ('reminders', 'push', 'localnotifications')):
@@ -47,6 +109,16 @@ permission_aliases = {
  'INTERNET':'android.permission.INTERNET','ACCESS_NETWORK_STATE':'android.permission.ACCESS_NETWORK_STATE',
 }
 names = [permission_aliases.get(p, p if p.startswith('android.permission.') else ('android.permission.' + p if re.fullmatch(r'[A-Z][A-Z0-9_]*', p) else '')) for p in permissions]
+if 'android.permission.ACCESS_FINE_LOCATION' in names and 'android.permission.ACCESS_COARSE_LOCATION' not in names: names.append('android.permission.ACCESS_COARSE_LOCATION')
+if {'BLUETOOTH_CONNECT','BLUETOOTH_SCAN'} & permissions and manifest.exists():
+    _mt = manifest.read_text(encoding='utf-8')
+    _legacy = []
+    if 'android.permission.BLUETOOTH' not in _mt: _legacy.append('    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />')
+    if 'android.permission.BLUETOOTH_ADMIN' not in _mt: _legacy.append('    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />')
+    if _legacy:
+        _pos = _mt.find('>', _mt.find('<manifest')) + 1
+        _mt = _mt[:_pos] + '\n' + '\n'.join(_legacy) + _mt[_pos:]
+        manifest.write_text(_mt, encoding='utf-8')
 if 'biometric' in (config.get('nativeFeatures') or []): names.append('android.permission.USE_BIOMETRIC')
 if 'reminders' in (config.get('nativeFeatures') or []): names += ['android.permission.POST_NOTIFICATIONS','android.permission.VIBRATE']
 _selected_features = set(config.get('nativeFeatures') or [])
@@ -55,6 +127,13 @@ if _selected_features & {'localnotifications', 'push'}: names += ['android.permi
 if 'haptics' in _selected_features: names.append('android.permission.VIBRATE')
 if 'networkstatus' in _selected_features: names.append('android.permission.ACCESS_NETWORK_STATE')
 if manifest.exists(): add_permissions(manifest, sorted(set(names)))
+if 'BLUETOOTH_SCAN' in permissions and not ({'ACCESS_FINE_LOCATION','ACCESS_COARSE_LOCATION'} & permissions) and manifest.exists():
+    _mt = manifest.read_text(encoding='utf-8')
+    _scan = re.search(r'<uses-permission\b(?=[^>]*android:name="android.permission.BLUETOOTH_SCAN")[^>]*/?>', _mt)
+    if _scan and 'usesPermissionFlags' not in _scan.group(0):
+        _replacement = _scan.group(0).replace('/>', 'android:usesPermissionFlags="neverForLocation" />')
+        _mt = _mt[:_scan.start()] + _replacement + _mt[_scan.end():]
+        manifest.write_text(_mt, encoding='utf-8')
 
 # Native DownloadManager + MediaStore bridge. APK/AAB/ZIP downloads are placed in the
 # public Downloads/WyBuild subfolders without MANAGE_EXTERNAL_STORAGE. Text exports use MediaStore.
@@ -264,11 +343,72 @@ if not gradle.exists(): raise SystemExit(f'Expected Capacitor Gradle file is mis
 meta_path = Path(os.environ.get('GITHUB_WORKSPACE','')) / '.wybuild-out' / 'capacitor-meta.json'
 meta = json.loads(meta_path.read_text(encoding='utf-8')) if meta_path.exists() else {}
 gradle_text = gradle.read_text(encoding='utf-8')
+# Deterministic R8/ABI/native-symbol configuration. Existing project declarations are patched in place,
+# never replaced wholesale; each change is logged for the build summary.
+patch_log = []
+abi_filters = config.get('abiFilters') or ['arm64-v8a']
+allowed_abis = {'arm64-v8a', 'armeabi-v7a', 'x86_64'}
+if not isinstance(abi_filters, list) or not abi_filters or any(a not in allowed_abis for a in abi_filters):
+    raise SystemExit('Invalid abiFilters. Choose one or more of arm64-v8a, armeabi-v7a, x86_64 in WyBuild Android build settings.')
+# Ensure an ABI selection is explicit in the generated Gradle project; if a committed project already declares
+# filters, preserve them and warn if they conflict rather than silently replacing the project's native ABI policy.
+existing_abis = set(re.findall(r'["\'](arm64-v8a|armeabi-v7a|x86_64|x86)["\']', gradle_text))
+if existing_abis and not set(abi_filters).issubset(existing_abis):
+    print('::warning::WyBuild ABI selection differs from committed Gradle ABI filters. The committed Gradle ABI filters are retained; update app/build.gradle if the mismatch is unintended.')
+    abi_filters = sorted(existing_abis & allowed_abis) or abi_filters
+elif not existing_abis:
+    ndk_block = "ndk { abiFilters " + ', '.join("'" + a + "'" for a in abi_filters) + " }"
+    if re.search(r'defaultConfig\s*\{', gradle_text):
+        gradle_text = re.sub(r'(defaultConfig\s*\{)', r'\1\n        ' + ndk_block, gradle_text, count=1)
+        patch_log.append('Added ABI filters: ' + ', '.join(abi_filters))
+# Generate keep rules for Capacitor plugin discovery and JNI/native entry points.
+proguard = project / 'app/proguard-rules.pro'
+keep = '''# WyBuild generated rules: Capacitor reflection and JNI entry points.
+-keep class * extends com.getcapacitor.Plugin { *; }
+-keep @com.getcapacitor.annotation.CapacitorPlugin class * { *; }
+-keepclasseswithmembernames,includedescriptorclasses class * { native <methods>; }
+-keepclasseswithmembernames class * { native <methods>; }
+-keep class **.BuildConfig { *; }
+'''
+old_keep = proguard.read_text(encoding='utf-8') if proguard.exists() else ''
+if 'WyBuild generated rules' not in old_keep:
+    proguard.write_text(old_keep.rstrip() + ('\n\n' if old_keep.strip() else '') + keep, encoding='utf-8')
+    patch_log.append('Added Capacitor/JNI R8 keep rules')
+minify = config.get('minifyEnabled', True) is not False
+shrink = config.get('shrinkResources', True) is not False
+build_types_match = re.search(r'buildTypes\s*\{', gradle_text)
+release_match = None
+if build_types_match:
+    candidate = re.search(r'release\s*\{', gradle_text[build_types_match.end():])
+    if candidate:
+        release_match = re.search(r'release\s*\{', gradle_text[build_types_match.end():])
+if release_match:
+    # Update only buildTypes.release, not signingConfigs.release or product flavor blocks.
+    start = release_match.end(); depth = 1; i = start
+    while i < len(gradle_text) and depth:
+        if gradle_text[i] == '{': depth += 1
+        elif gradle_text[i] == '}': depth -= 1
+        i += 1
+    body = gradle_text[start:i-1]
+    body = re.sub(r'(?m)^\s*minifyEnabled\s+\w+\s*;?\s*$', '', body)
+    body = re.sub(r'(?m)^\s*shrinkResources\s+\w+\s*;?\s*$', '', body)
+    body = re.sub(r'(?m)^\s*ndk\s*\{\s*debugSymbolLevel\s+[\"\']FULL[\"\']\s*\}\s*$', '', body)
+    body = body.rstrip() + f"\n            minifyEnabled {str(minify).lower()}\n            shrinkResources {str(shrink and minify).lower()}\n            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'\n            ndk {{ debugSymbolLevel 'FULL' }}\n        "
+    gradle_text = gradle_text[:start] + body + gradle_text[i-1:]
+    patch_log.append(f'Release R8 minify={minify}, resource shrinking={shrink and minify}; native debug symbols FULL')
+else:
+    print('::warning::No buildTypes.release block was found; WyBuild did not inject R8 settings or native debug symbols. Add android.buildTypes.release to app/build.gradle.')
+
 if re.search(r'versionCode\s*=?\s*\d+', gradle_text):
     gradle_text = re.sub(r'versionCode\s*=?\s*\d+', f"versionCode {int(meta.get('versionCode', 1))}", gradle_text, count=1)
 if re.search(r'versionName\s*=?\s*[\"\'][^\"\']*[\"\']', gradle_text):
     gradle_text = re.sub(r'versionName\s*=?\s*[\"\'][^\"\']*[\"\']', f'versionName "{str(meta.get("versionName", "1.0.0"))}"', gradle_text, count=1)
 gradle.write_text(gradle_text, encoding='utf-8')
+if patch_log:
+    patch_report = Path(os.environ.get('GITHUB_WORKSPACE','')) / '.wybuild-out' / 'applied-patches.txt'
+    patch_report.parent.mkdir(parents=True, exist_ok=True)
+    patch_report.write_text('\n'.join(patch_log) + '\n', encoding='utf-8')
+    for item in patch_log: print('::notice::WyBuild Android patch: ' + item)
 ks_rel = os.path.relpath(ks, project).replace('\\','/')
 props = project / 'wybuild-signing.properties'
 def java_property_escape(value):
@@ -437,6 +577,128 @@ public class WyBuildShareTargetPlugin extends Plugin {
             source = source.replace('import com.getcapacitor.BridgeActivity;', 'import com.getcapacitor.BridgeActivity;\n' + import_line)
         main_activity.write_text(source, encoding='utf-8')
 
+# Feature-scoped runtime permission bridge for the permission catalogue. The site must call
+# request() from the user action that needs the capability; no permission is requested at startup.
+for main_activity in sorted([*java_root.rglob('MainActivity.java'), *java_root.rglob('MainActivity.kt')]):
+    source = main_activity.read_text(encoding='utf-8')
+    package_match = re.search(r'^package\s+([\w.]+)\s*;?', source, re.M)
+    if not package_match: continue
+    package_name = package_match.group(1)
+    plugin_dir = java_root / Path(*package_name.split('.')) / 'wybuild'
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    plugin_file = plugin_dir / 'WyBuildPermissionsPlugin.java'
+    plugin_source = r'''package __PACKAGE__.wybuild;
+
+import android.Manifest;
+import android.content.Intent;
+import android.net.Uri;
+import android.provider.Settings;
+import android.os.Build;
+import com.getcapacitor.JSObject;
+import com.getcapacitor.PermissionState;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
+
+@CapacitorPlugin(name = "WyBuildPermissions", permissions = {
+  @Permission(alias = "camera", strings = { Manifest.permission.CAMERA }),
+  @Permission(alias = "microphone", strings = { Manifest.permission.RECORD_AUDIO }),
+  @Permission(alias = "location", strings = { Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION }),
+  @Permission(alias = "locationCoarse", strings = { Manifest.permission.ACCESS_COARSE_LOCATION }),
+  @Permission(alias = "notifications", strings = { Manifest.permission.POST_NOTIFICATIONS }),
+  @Permission(alias = "bluetoothConnect", strings = { Manifest.permission.BLUETOOTH_CONNECT }),
+  @Permission(alias = "bluetoothScan", strings = { Manifest.permission.BLUETOOTH_SCAN }),
+  @Permission(alias = "contacts", strings = { Manifest.permission.READ_CONTACTS }),
+  @Permission(alias = "calendar", strings = { Manifest.permission.READ_CALENDAR }),
+  @Permission(alias = "mediaImages", strings = { Manifest.permission.READ_MEDIA_IMAGES }),
+  @Permission(alias = "mediaVideo", strings = { Manifest.permission.READ_MEDIA_VIDEO }),
+  @Permission(alias = "mediaAudio", strings = { Manifest.permission.READ_MEDIA_AUDIO })
+})
+public class WyBuildPermissionsPlugin extends Plugin {
+  private String aliasFor(String feature) {
+    switch (feature == null ? "" : feature.toLowerCase()) {
+      case "camera": return "camera";
+      case "microphone": case "record_audio": return "microphone";
+      case "location": case "location_precise": return "location";
+      case "location_approximate": return "locationCoarse";
+      case "notifications": case "push": return "notifications";
+      case "bluetooth": case "bluetooth_connect": return "bluetoothConnect";
+      case "bluetooth_scan": return "bluetoothScan";
+      case "contacts": return "contacts";
+      case "calendar": return "calendar";
+      case "media_images": return "mediaImages";
+      case "media_video": return "mediaVideo";
+      case "media_audio": return "mediaAudio";
+      default: return null;
+    }
+  }
+  private String permissionFor(String alias) {
+    if ("camera".equals(alias)) return Manifest.permission.CAMERA;
+    if ("microphone".equals(alias)) return Manifest.permission.RECORD_AUDIO;
+    if ("location".equals(alias)) return Manifest.permission.ACCESS_FINE_LOCATION;
+    if ("locationCoarse".equals(alias)) return Manifest.permission.ACCESS_COARSE_LOCATION;
+    if ("notifications".equals(alias)) return Manifest.permission.POST_NOTIFICATIONS;
+    if ("bluetoothConnect".equals(alias)) return Manifest.permission.BLUETOOTH_CONNECT;
+    if ("bluetoothScan".equals(alias)) return Manifest.permission.BLUETOOTH_SCAN;
+    if ("contacts".equals(alias)) return Manifest.permission.READ_CONTACTS;
+    if ("calendar".equals(alias)) return Manifest.permission.READ_CALENDAR;
+    if ("mediaImages".equals(alias)) return Manifest.permission.READ_MEDIA_IMAGES;
+    if ("mediaVideo".equals(alias)) return Manifest.permission.READ_MEDIA_VIDEO;
+    if ("mediaAudio".equals(alias)) return Manifest.permission.READ_MEDIA_AUDIO;
+    return "";
+  }
+  private String rationale(String feature) {
+    if ("camera".equals(feature)) return "Allow camera access only when you choose to capture a photo or video.";
+    if ("microphone".equals(feature)) return "Allow microphone access only when you start recording or voice capture.";
+    if (feature != null && feature.startsWith("location")) return "Allow location access only when you use a location feature.";
+    if ("notifications".equals(feature) || "push".equals(feature)) return "Allow notifications so the app can show alerts you requested.";
+    if (feature != null && feature.startsWith("bluetooth")) return "Allow nearby-device access only when you connect to or scan for a Bluetooth device.";
+    if ("contacts".equals(feature)) return "Allow contact access only when you choose to use a contacts feature. Prefer the system contact picker when possible.";
+    if ("calendar".equals(feature)) return "Allow calendar access only when the app needs to read your calendar.";
+    return "Allow this permission only for the feature you just selected.";
+  }
+  private void resolveState(PluginCall call, String feature, String alias) {
+    PermissionState state = getPermissionState(alias);
+    String permission = permissionFor(alias);
+    boolean rationale = !permission.isEmpty() && getActivity().shouldShowRequestPermissionRationale(permission);
+    JSObject out = new JSObject(); out.put("feature", feature); out.put("granted", state == PermissionState.GRANTED);
+    out.put("state", state.toString().toLowerCase()); out.put("shouldShowRationale", rationale);
+    out.put("rationale", rationale(feature)); call.resolve(out);
+  }
+  @PluginMethod public void check(PluginCall call) {
+    String feature = call.getString("feature", ""); String alias = aliasFor(feature);
+    if (alias == null) { call.reject("Unsupported or install-time permission feature: " + feature, "UNSUPPORTED_PERMISSION"); return; }
+    if (("notifications".equals(alias) && Build.VERSION.SDK_INT < 33) || (("bluetoothConnect".equals(alias) || "bluetoothScan".equals(alias)) && Build.VERSION.SDK_INT < 31) || ((alias.startsWith("media")) && Build.VERSION.SDK_INT < 33)) {
+      JSObject out = new JSObject(); out.put("feature", feature); out.put("granted", true); out.put("state", "granted"); out.put("shouldShowRationale", false); out.put("rationale", rationale(feature)); call.resolve(out); return;
+    }
+    resolveState(call, feature, alias);
+  }
+  @PluginMethod public void request(PluginCall call) {
+    String feature = call.getString("feature", ""); String alias = aliasFor(feature);
+    if (alias == null) { call.reject("Unsupported or install-time permission feature: " + feature, "UNSUPPORTED_PERMISSION"); return; }
+    if (("notifications".equals(alias) && Build.VERSION.SDK_INT < 33) || (("bluetoothConnect".equals(alias) || "bluetoothScan".equals(alias)) && Build.VERSION.SDK_INT < 31) || ((alias.startsWith("media")) && Build.VERSION.SDK_INT < 33)) {
+      JSObject out = new JSObject(); out.put("feature", feature); out.put("granted", true); out.put("state", "granted"); out.put("shouldShowRationale", false); out.put("rationale", rationale(feature)); call.resolve(out); return;
+    }
+    requestPermissionForAlias(alias, call, "permissionResult");
+  }
+  @PermissionCallback private void permissionResult(PluginCall call) {
+    String feature = call.getString("feature", ""); String alias = aliasFor(feature);
+    if (alias == null) { call.reject("Permission feature was lost during the request", "PERMISSION_CALLBACK_ERROR"); return; }
+    resolveState(call, feature, alias);
+  }
+  @PluginMethod public void openSettings(PluginCall call) {
+    try {
+      Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getContext().getPackageName()));
+      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); getContext().startActivity(intent); call.resolve();
+    } catch (Exception e) { call.reject("Could not open Android app settings", "OPEN_SETTINGS_FAILED", e); }
+  }
+}
+'''.replace('__PACKAGE__', package_name)
+    plugin_file.write_text(plugin_source, encoding='utf-8')
+
 # Register all generated custom plugins in one MainActivity.onCreate method. Keeping this
 # in one place prevents duplicate onCreate methods when contacts and share-target are both enabled.
 for main_activity in (project / 'app/src/main/java').rglob('MainActivity.java'):
@@ -449,7 +711,13 @@ for main_activity in (project / 'app/src/main/java').rglob('MainActivity.java'):
             source = source.replace('import com.getcapacitor.BridgeActivity;', 'import com.getcapacitor.BridgeActivity;\n' + import_line)
         plugin_registrations.append('        registerPlugin(WyBuildDownloadsPlugin.class);')
     contacts_plugin = main_activity.parent / 'wybuild' / 'WyBuildContactsPlugin.java'
+    permissions_plugin = main_activity.parent / 'wybuild' / 'WyBuildPermissionsPlugin.java'
     share_plugin = project / 'app/src/main/java/com/wybuild/sharetarget/WyBuildShareTargetPlugin.java'
+    if permissions_plugin.exists():
+        import_line = 'import ' + '.'.join(permissions_plugin.relative_to(project / 'app/src/main/java').with_suffix('').parts) + ';'
+        if import_line not in source:
+            source = source.replace('import com.getcapacitor.BridgeActivity;', 'import com.getcapacitor.BridgeActivity;\n' + import_line)
+        plugin_registrations.append('        registerPlugin(WyBuildPermissionsPlugin.class);')
     if contacts_plugin.exists():
         import_line = 'import ' + '.'.join(contacts_plugin.relative_to(project / 'app/src/main/java').with_suffix('').parts) + ';'
         if import_line not in source:
@@ -460,26 +728,84 @@ for main_activity in (project / 'app/src/main/java').rglob('MainActivity.java'):
             source = source.replace('import com.getcapacitor.BridgeActivity;', 'import com.getcapacitor.BridgeActivity;\nimport com.wybuild.sharetarget.WyBuildShareTargetPlugin;')
         plugin_registrations.append('        registerPlugin(WyBuildShareTargetPlugin.class);')
     if plugin_registrations:
-        # Accept `onCreate(Bundle b)` as well as `onCreate(android.os.Bundle b)`: projects that ship their own native plugin
-        # (for example DfoxAudioPlugin) already override onCreate, and a second override would not compile.
-        on_create = re.search(r'(?:public\s+)?void\s+onCreate\s*\(\s*(?:android\.os\.)?Bundle\s+\w+\s*\)\s*\{', source)
-        if on_create:
+        # Find Bundle onCreate methods even when the project uses annotations, final parameters,
+        # fully-qualified Bundle types or a throws clause. The old narrow regex missed these forms
+        # and could append a second lifecycle override to a native MainActivity.
+        declarations = list(re.finditer(r'\bvoid\s+onCreate\s*\(([^)]*)\)\s*(?:throws\s+[^\{]+)?\{', source))
+        bundle_methods = [m for m in declarations if re.search(r'(?:^|[.\s])Bundle\s+\w+\s*$', m.group(1))]
+
+        def method_end(text, opening):
+            depth = 1
+            i = opening
+            in_string = None
+            escaped = False
+            while i < len(text):
+                ch = text[i]
+                if in_string:
+                    if escaped: escaped = False
+                    elif ch == '\\': escaped = True
+                    elif ch == in_string: in_string = None
+                elif ch in ('"', "'"): in_string = ch
+                elif ch == '{': depth += 1
+                elif ch == '}':
+                    depth -= 1
+                    if depth == 0: return i + 1
+                i += 1
+            raise SystemExit('MainActivity has an unterminated onCreate method; repair its Java braces before building.')
+
+        if len(bundle_methods) > 1:
+            # Older WyBuild runs could append a generated lifecycle override beside the app's own
+            # onCreate. Preserve the app's custom method, move generated registrations into it,
+            # and remove only methods whose complete body is WyBuild boilerplate.
+            generated = []
+            for m in bundle_methods:
+                end = method_end(source, m.end())
+                body = source[m.end():end-1]
+                if re.fullmatch(r'[\s;]*(?:(?:registerPlugin\s*\([^;]+\)\s*;|super\.onCreate\s*\([^;]*\)\s*;|//[^\n]*|/\*[\s\S]*?\*/)[\s;]*)*', body):
+                    regs = re.findall(r'registerPlugin\s*\([^;]+\)\s*;', body)
+                    generated.append((m.start(), end, regs))
+            if not generated:
+                raise SystemExit(f'MainActivity contains {len(bundle_methods)} onCreate(Bundle) methods with custom logic. WyBuild will not delete application code; merge them into one method and rebuild.')
+            # Prefer an application-owned method when one exists; otherwise keep the first generated method.
+            generated_starts = {x[0] for x in generated}
+            keep = next((m for m in bundle_methods if m.start() not in generated_starts), bundle_methods[0])
+            merged_regs = []
+            for _, _, regs in generated:
+                for reg in regs:
+                    if reg not in merged_regs: merged_regs.append(reg)
+            remove_spans = [(a,b) for a,b,_ in generated if a != keep.start()]
+            for a,b in reversed(remove_spans):
+                source = source[:a] + source[b:]
+            declarations = list(re.finditer(r'\bvoid\s+onCreate\s*\(([^)]*)\)\s*(?:throws\s+[^\{]+)?\{', source))
+            bundle_methods = [m for m in declarations if re.search(r'(?:^|[.\s])Bundle\s+\w+\s*$', m.group(1))]
+            keep = next((m for m in bundle_methods if m.start() not in {a for a,_ in remove_spans}), bundle_methods[0])
+            keep_end = method_end(source, keep.end())
+            keep_body = source[keep.end():keep_end-1]
+            missing_regs = [r for r in merged_regs if r not in keep_body]
+            if missing_regs:
+                source = source[:keep.end()] + '\n        ' + '\n        '.join(missing_regs) + source[keep.end():]
+            declarations = list(re.finditer(r'\bvoid\s+onCreate\s*\(([^)]*)\)\s*(?:throws\s+[^\{]+)?\{', source))
+            bundle_methods = [m for m in declarations if re.search(r'(?:^|[.\s])Bundle\s+\w+\s*$', m.group(1))]
+            if len(bundle_methods) != 1:
+                raise SystemExit(f'WyBuild could not reduce MainActivity to one onCreate(Bundle) method (found {len(bundle_methods)}). Merge the lifecycle methods manually.')
+
+        if bundle_methods:
+            on_create = bundle_methods[0]
             body_start = on_create.end()
-            missing = []
-            for registration in plugin_registrations:
-                if registration.strip() not in source:
-                    missing.append(registration)
+            missing = [r for r in plugin_registrations if r.strip() not in source[body_start:method_end(source, body_start)-1]]
             if missing:
                 source = source[:body_start] + '\n' + '\n'.join(missing) + source[body_start:]
+        elif declarations:
+            raise SystemExit('MainActivity has an onCreate method whose parameter is not a supported Bundle signature. WyBuild will not create a duplicate lifecycle method; register WyBuild plugins in the existing method.')
         else:
             class_match = re.search(r'public class MainActivity extends BridgeActivity\s*\{', source)
-            if re.search(r'\bvoid\s+onCreate\s*\(', source):
-                raise SystemExit('MainActivity already declares an onCreate WyBuild cannot extend automatically. Register WyBuild plugins there or remove the custom override.')
             if class_match:
                 block = '\n    @Override\n    public void onCreate(android.os.Bundle savedInstanceState) {\n' + '\n'.join(plugin_registrations) + '\n        super.onCreate(savedInstanceState);\n    }\n'
                 if share_plugin.exists() and 'protected void onNewIntent(' not in source:
                     block += '    @Override\n    protected void onNewIntent(android.content.Intent intent) {\n        super.onNewIntent(intent);\n        setIntent(intent);\n    }\n'
                 source = source[:class_match.end()] + block + source[class_match.end():]
+            else:
+                raise SystemExit('Could not safely locate public MainActivity extends BridgeActivity; register WyBuild plugins manually rather than generating a duplicate lifecycle override.')
     main_activity.write_text(source, encoding='utf-8')
 
 # Kotlin MainActivity support for WyBuild-generated Java Capacitor plugins. Kotlin uses
@@ -493,6 +819,7 @@ for main_activity in (project / 'app/src/main/java').rglob('MainActivity.kt'):
     plugin_specs = [
         (main_activity.parent / 'wybuild' / 'WyBuildDownloadsPlugin.java', f'{package_name}.wybuild.WyBuildDownloadsPlugin'),
         (main_activity.parent / 'wybuild' / 'WyBuildContactsPlugin.java', f'{package_name}.wybuild.WyBuildContactsPlugin'),
+        (main_activity.parent / 'wybuild' / 'WyBuildPermissionsPlugin.java', f'{package_name}.wybuild.WyBuildPermissionsPlugin'),
         (project / 'app/src/main/java/com/wybuild/sharetarget/WyBuildShareTargetPlugin.java', 'com.wybuild.sharetarget.WyBuildShareTargetPlugin'),
     ]
     registrations = []
@@ -583,6 +910,9 @@ if _cmake_lists or 'externalNativeBuild' in _g:
     _meta_dir = Path(os.environ.get('GITHUB_WORKSPACE', '.')) / '.wybuild-out'
     _meta_dir.mkdir(parents=True, exist_ok=True)
     (_meta_dir / 'native-libs.txt').write_text('\n'.join(sorted(set(_libs))) + ('\n' if _libs else ''), encoding='utf-8')
+    _uses_cpp_shared = any('c++_shared' in _cm.read_text(encoding='utf-8', errors='replace') for _cm in _cmake_lists)
+    _uses_cpp_shared = _uses_cpp_shared or 'c++_shared' in _g
+    (_meta_dir / 'uses-cpp-shared.txt').write_text('true' if _uses_cpp_shared else 'false', encoding='utf-8')
     print('Native code project detected; shared libraries required in the APK: ' + (', '.join(sorted(set(_libs))) or '(none declared)'))
     _app_id = re.search(r'applicationId\s*=?\s*["\']([^"\']+)["\']', _g)
     if _app_id and meta.get('packageId') and _app_id.group(1) != meta.get('packageId'):
