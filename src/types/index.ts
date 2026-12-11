@@ -89,6 +89,7 @@ export interface TwaConfig {
   allow16kPageSizeOverride?: boolean;
   androidVariant?: string;
   privacyPolicyUrl?: string;
+  sizeBudgetMb?: number;
   allowLoopbackCleartext?: boolean;
 }
 
