@@ -21,9 +21,10 @@ test('new helper is installed with the workflow and sizeBudgetMb is wired end to
 test('Vercel packages workflow helpers required by the API at runtime', () => {
   const config = JSON.parse(read('vercel.json'));
   const include = config.functions['api/index.js'].includeFiles;
-  assert.ok(Array.isArray(include), 'includeFiles must be an explicit glob array');
-  assert.ok(include.some((glob) => glob === 'workflow/**' || glob === 'workflow/**/*'), 'workflow helper directory must be included');
-  assert.ok(include.some((glob) => glob === 'lib/**' || glob === 'lib/**/*'), 'API library directory must be included');
+  assert.equal(typeof include, 'string', 'Vercel includeFiles must be a string glob');
+  assert.equal(include, '{workflow/**,lib/**}', 'both runtime directories must be covered by one valid glob string');
+  assert.match(include, /workflow\/\*\*/, 'workflow helper directory must be included');
+  assert.match(include, /lib\/\*\*/, 'API library directory must be included');
   for (const helper of [
     'workflow/wybuild/android-smoke.sh',
     'workflow/wybuild/android-quality-gates.py',
