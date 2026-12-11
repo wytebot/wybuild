@@ -29,3 +29,7 @@ The standalone app remains a locally bundled Capacitor app (no `server.url` poin
 - Both the copied Android assets and final APK must contain the runtime config and native bridge.
 - The compatibility analyzer now ignores directory names by path segment. It no longer mistakes the runner workspace path `/.../wybuild/wybuild/...` for a directory that should be excluded, and a zero-file scan is reported as inconclusive/amber instead of green.
 - Same-origin API guidance points to WyBuild Help's existing **Backend & sign-in survival settings** section. It is informational, not an automatic build blocker.
+
+## Vercel function file inclusion (schema-safe)
+
+The `functions.api/index.js.includeFiles` setting in `vercel.json` must be a single glob string, not an array. The current pattern `{workflow/**,lib/**}` includes both runtime directories. The static regression suite checks the setting's type, exact coverage, function entrypoint files, and required helper/library files.
