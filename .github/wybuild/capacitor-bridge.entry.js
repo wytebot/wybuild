@@ -23,6 +23,7 @@ import { registerPlugin } from '@capacitor/core';
 const WyBuildContactsPlugin = registerPlugin('WyBuildContacts');
 const WyBuildDownloadsPlugin = registerPlugin('WyBuildDownloads');
 const WyBuildPermissionsPlugin = registerPlugin('WyBuildPermissions');
+const WyBuildMediaPlugin = registerPlugin('WyBuildMedia');
 
 const safe = async (fn) => { try { return await fn(); } catch (e) { return { ok: false, error: String(e?.message || e) }; } };
 const pendingNativeUrls = (window.__WYBUILD_PENDING_APP_URLS__ = window.__WYBUILD_PENDING_APP_URLS__ || []);
@@ -374,6 +375,14 @@ const native = {
     pick: async () => safe(async () => {
       if (!window.Capacitor?.isNativePlatform?.()) throw new Error('Contact picker is available in the native Android app only.');
       return await WyBuildContactsPlugin.pick();
+    }),
+  },
+  media: {
+    // Android system photo picker; needs no media permission. type: 'image' | 'video' | 'all'.
+    pick: async (options = {}) => safe(async () => {
+      if (!window.Capacitor?.isNativePlatform?.()) throw new Error('The photo picker bridge is available in the native Android app only.');
+      const out = await WyBuildMediaPlugin.pick({ type: options.type || 'image', multiple: !!options.multiple });
+      return { ...out, files: (out.files || []).map((f) => ({ ...f, webPath: window.Capacitor.convertFileSrc(f.path) })) };
     }),
   },
   share: (title, text, url) => safe(() => Share.share({ title, text, url })),

@@ -298,8 +298,11 @@ public class WyBuildActivity extends Activity {
     private void configureWindow() {
         Window w = getWindow();
         w.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
-        w.setStatusBarColor(fullscreen ? backgroundColor : themeColor);
-        w.setNavigationBarColor(fullscreen ? backgroundColor : navColor);
+        // Android 15+ is edge-to-edge and ignores bar colors; the padded root view paints behind the bars instead.
+        if (Build.VERSION.SDK_INT < 35) {
+            w.setStatusBarColor(fullscreen ? backgroundColor : themeColor);
+            w.setNavigationBarColor(fullscreen ? backgroundColor : navColor);
+        }
         if (Build.VERSION.SDK_INT >= 28) {
             WindowManager.LayoutParams lp = w.getAttributes();
             lp.layoutInDisplayCutoutMode = Build.VERSION.SDK_INT >= 30

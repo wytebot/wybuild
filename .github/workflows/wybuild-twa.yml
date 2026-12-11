@@ -1,5 +1,5 @@
-# wybuild-twa-workflow-version: 55
-# v55: Android quality gates, Gradle caching, native project preservation, optional debug artifact, and 16 KB all-library inspection.
+# wybuild-twa-workflow-version: 57
+# v57: API 36 auto-alignment, bundletool AAB validation, API 35 smoke test, strict APK signature checks.
 # v54: Kotlin MainActivity support for WyBuild-generated Capacitor plugins; retains committed native Android projects.
 # v53: Committed android/ projects with native NDK/CMake code (DFox Oboe engine): merge capacitor.config.ts, install NDK/CMake, verify the .so is in the APK.
 # v51: prefer Vercel Production config, then matching GitHub repository secrets, then repository variables and project fallbacks.
@@ -240,6 +240,23 @@ jobs:
         with:
           distribution: temurin
           java-version: "21" # Capacitor 7 Android plugins compile with Java 21
+
+      - name: Cache bundletool
+        uses: actions/cache@v4
+        with:
+          path: .wybuild-tools/bundletool
+          key: bundletool-${{ runner.os }}-1.18.3
+
+      - name: Fetch and verify bundletool
+        run: |
+          set -euo pipefail
+          VERSION=1.18.3
+          SHA256=a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29
+          JAR="$WB_TOOLS/bundletool/bundletool-all-$VERSION.jar"
+          mkdir -p "$(dirname "$JAR")"
+          [ -f "$JAR" ] || curl -fsSL --retry 3 --retry-all-errors -o "$JAR" "https://github.com/google/bundletool/releases/download/$VERSION/bundletool-all-$VERSION.jar"
+          echo "$SHA256  $JAR" | sha256sum -c - || { rm -f "$JAR"; echo "::error::bundletool checksum mismatch; refusing to run it."; exit 1; }
+          echo "WB_BUNDLETOOL=$JAR" >> "$GITHUB_ENV"
 
       - name: Configure Gradle dependency and build cache
         uses: gradle/actions/setup-gradle@v4
@@ -769,6 +786,12 @@ jobs:
           }
           NODEICONCHECK
           NODE_PATH="$WB_TOOLS/icon/node_modules" node .github/wybuild/apply-launcher-icon.mjs
+          # Play baseline for store-ready builds: compileSdk/targetSdk 36 with a compatible AGP and wrapper.
+          if [ "$STORE_READY" = "true" ]; then
+            CLT="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"; [ -x "$CLT" ] || CLT="$ANDROID_HOME/bin/sdkmanager"
+            yes | "$CLT" --sdk_root="$ANDROID_HOME" "platforms;android-36" "build-tools;36.0.0" > "$RUNNER_TEMP/wb-sdk36.log" 2>&1 || { tail -20 "$RUNNER_TEMP/wb-sdk36.log"; echo "::error::Could not install Android API 36."; exit 1; }
+            python3 .github/wybuild/capacitor-finalize.py --align-sdk "$P"
+          fi
           # 3) Optional hook for anything else: runs inside the generated project
           if [ -f wybuild/twa-patch.sh ]; then
             echo "Running wybuild/twa-patch.sh"; (cd "$P" && bash "$GITHUB_WORKSPACE/wybuild/twa-patch.sh")
@@ -894,6 +917,14 @@ jobs:
           CI: "true"
         run: |
           set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || SDKM="$(command -v sdkmanager || true)"
+          [ -n "$SDKM" ] || { echo "::error::sdkmanager is required to install Android API 36 and current build-tools for Play release validation."; exit 1; }
+          yes | "$SDKM" --licenses --sdk_root="$SDK" >/dev/null 2>&1 || true
+          yes | "$SDKM" --sdk_root="$SDK" "platforms;android-36" "build-tools;36.0.0" > "$RUNNER_TEMP/wybuild-play-sdk.log" 2>&1 || { tail -20 "$RUNNER_TEMP/wybuild-play-sdk.log"; echo "::error::Could not install Android API 36 / build-tools 36.0.0 required for current Google Play release checks."; exit 1; }
+          [ -d "$SDK/platforms/android-36" ] && [ -x "$SDK/build-tools/36.0.0/apksigner" ] || { echo "::error::Android API 36 or build-tools 36.0.0 did not install correctly."; exit 1; }
+          echo "Android API 36 and build-tools 36.0.0 are ready for Play release validation."
           python3 .github/wybuild/capacitor-finalize.py "$GITHUB_WORKSPACE/android"
           chmod +x android/gradlew
           cd android
@@ -946,11 +977,12 @@ jobs:
           if [ "$NEED_APK" = true ]; then test -f "$APK" || { echo "::error::Capacitor Gradle did not produce a release APK."; exit 1; }; cp "$APK" "$DIST/$NAME.apk"; fi
           if [ "$NEED_AAB" = true ]; then test -f "$AAB" || { echo "::error::Capacitor Gradle did not produce a release AAB."; exit 1; }; cp "$AAB" "$DIST/$NAME.aab"; fi
           BT="$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -1 || true)"
-          if [ -n "$BT" ] && [ -f "$APK" ]; then
+          if [ "$NEED_APK" = true ]; then
+            [ -n "$BT" ] && [ -x "$BT/apksigner" ] || { echo "::error::Android build-tools apksigner is required; refusing to publish an unverified APK."; exit 1; }
             SIGNATURE_REPORT="$("$BT/apksigner" verify --verbose "$APK" 2>&1)" || { echo "$SIGNATURE_REPORT"; echo "::error::APK signature verification failed. Recheck the release keystore and signing configuration."; exit 1; }
             printf '%s\n' "$SIGNATURE_REPORT"
-            echo "$SIGNATURE_REPORT" | grep -q 'Verified using v2 scheme' || { echo "::error::APK is not verified with signature scheme v2. Rebuild with v2 signing enabled."; exit 1; }
-            echo "$SIGNATURE_REPORT" | grep -q 'Verified using v3 scheme' || { echo "::error::APK is not verified with signature scheme v3. Rebuild with v3 signing enabled."; exit 1; }
+            echo "$SIGNATURE_REPORT" | grep -q 'Verified using v2 scheme.*: true' || { echo "::error::APK is not verified with signature scheme v2. Rebuild with v2 signing enabled."; exit 1; }
+            echo "$SIGNATURE_REPORT" | grep -q 'Verified using v3 scheme.*: true' || { echo "::error::APK is not verified with signature scheme v3. Rebuild with v3 signing enabled."; exit 1; }
           fi
           if [ -f "$DIST/$NAME.aab" ]; then jarsigner -verify -verbose -certs "$DIST/$NAME.aab" >/dev/null; fi
           if [ "$DEBUG_VARIANT" = true ]; then
@@ -963,6 +995,13 @@ jobs:
             APK_TO_INSPECT="$GITHUB_WORKSPACE/android/$APK"
             TARGET_SDK="$("$BT/aapt" dump badging "$APK_TO_INSPECT" | sed -n "s/.*targetSdkVersion:'\([0-9][0-9]*\)'.*/\1/p" | head -1)"
             [ -n "$TARGET_SDK" ] || { echo "::error::Could not determine targetSdkVersion from the built APK; native page-size compliance cannot be verified."; exit 1; }
+            # As of 31 August 2026, new Play apps and updates must target Android 16 / API 36.
+            if [ "$TARGET_SDK" -lt 36 ]; then
+              echo "::error::PLAY_TARGET_API_TOO_LOW: this APK targets API $TARGET_SDK. Google Play requires API 36+ for new apps and updates from 31 August 2026. Upgrade the committed Android project's targetSdk/compileSdk to 36 or later and rebuild."; exit 1
+            fi
+            ZIPALIGN="$BT/zipalign"
+            [ -x "$ZIPALIGN" ] || { echo "::error::Android build-tools zipalign is required for release APK verification."; exit 1; }
+            "$ZIPALIGN" -c -P 16 -v 4 "$APK_TO_INSPECT" || { echo "::error::APK ZIP entries are not 16 KB aligned. Rebuild with current Android Gradle Plugin/build-tools and 16 KB native packaging support."; exit 1; }
             ALLOW_16K_OVERRIDE="$(node -e "const c=JSON.parse(process.env.TWA_CONFIG||'{}');process.stdout.write(c.allow16kPageSizeOverride===true?'true':'false')")"
             "$BT/aapt" dump permissions "$APK_TO_INSPECT" > "$WB_OUT/apk-permissions.txt"
             "$BT/aapt" dump badging "$APK_TO_INSPECT" > "$WB_OUT/apk-badging.txt"
@@ -1080,7 +1119,9 @@ jobs:
           - To inspect a debug build with Chrome DevTools, set repository Actions variable WYBUILD_WEBVIEW_DEBUG=true for one diagnostic build, install it, connect the phone by USB, then open chrome://inspect on desktop Chrome. Turn the variable off after diagnosis; WebView debugging should not be enabled in public production builds.
           - CI validates the bundled HTML/config/assets but cannot reproduce device-only WebView failures without the affected device's runtime logs.
           EOF
-          if [ "$SIGN_MODE" != "remote" ]; then
+          if [ "$SIGN_MODE" != "remote" ] && [ "$USE_KEYSTORE" != "true" ]; then
+            echo "::warning::Signed with a temporary test key; its fingerprint is not a release fingerprint. Do not register it in Firebase or assetlinks.json for production."
+          elif [ "$SIGN_MODE" != "remote" ]; then
             KT_OUT="$(keytool -list -v -keystore "$WB_KEYSTORE_PATH" -alias "$WB_KEY_ALIAS" -storepass "$BUBBLEWRAP_KEYSTORE_PASSWORD" 2>&1 || true)"
             SHA1="$(printf '%s\n' "$KT_OUT" | sed -n 's/^[[:space:]]*SHA1:[[:space:]]*//p' | head -1 | tr -d '\r')"
             SHA256="$(printf '%s\n' "$KT_OUT" | sed -n 's/^[[:space:]]*SHA256:[[:space:]]*//p' | head -1 | tr -d '\r')"
@@ -1091,7 +1132,7 @@ jobs:
           else
             echo "::notice::Native Google login: register the SHA-1 of WyBuild's release signing key (and Google Play's app-signing SHA-1 for Play installs) in the Firebase Android app."
           fi
-          if [ "$SIGN_MODE" = "remote" ]; then SIGN_LINE="Signing: built with a throw-away key; WyBuild's signing service replaces it with the release key and verifies v1/v2/v3 signatures."; else SIGN_LINE="Signing: release keystore validated by WyBuild; APK/AAB signature verification passed."; fi
+          if [ "$SIGN_MODE" = "remote" ]; then SIGN_LINE="Signing: built with a throw-away key; WyBuild's signing service replaces it with the release key and verifies v1/v2/v3 signatures."; elif [ "$USE_KEYSTORE" != "true" ]; then SIGN_LINE="Signing: TEMPORARY TEST KEY. Not a release build; do not publish."; else SIGN_LINE="Signing: release keystore validated by WyBuild; APK/AAB signature verification passed."; fi
           cat > "$DIST/store-readiness.md" <<EOF
           # WyBuild Capacitor release
           - Engine: Capacitor + Android Gradle
@@ -1164,7 +1205,7 @@ jobs:
             pkill -f gradle 2>/dev/null || true
             UNSIGNED="$(ls "$P"/app/build/outputs/apk/release/*unsigned*.apk 2>/dev/null | head -1 || true)"
             if [ -n "$UNSIGNED" ]; then
-              zipalign -f -p 4 "$UNSIGNED" "$P/aligned.apk"
+              zipalign -f -P 16 4 "$UNSIGNED" "$P/aligned.apk"
               apksigner sign --ks "$WB_KEYSTORE_PATH" --ks-key-alias "$WB_KEY_ALIAS" \
                 --ks-pass env:BUBBLEWRAP_KEYSTORE_PASSWORD --key-pass env:BUBBLEWRAP_KEY_PASSWORD \
                 --out "$P/app-release-signed.apk" "$P/aligned.apk" < /dev/null
@@ -1193,6 +1234,21 @@ jobs:
           rm -f "$WB_OUT/verify.apk" "$WB_OUT/verify.aab"
           case "$OUTPUT" in apk|both) cp app-release-signed.apk "$WB_OUT/verify.apk" ;; esac
           case "$OUTPUT" in aab|both) cp app-release-bundle.aab "$WB_OUT/verify.aab" ;; esac
+          if [ -f "$WB_OUT/verify.apk" ]; then
+            APK="$WB_OUT/verify.apk"
+            SIG="$(apksigner verify --verbose "$APK" 2>&1)" || { echo "$SIG"; echo "::error::APK signature verification failed."; exit 1; }
+            for V in v2 v3; do echo "$SIG" | grep -q "Verified using $V scheme.*: true" || { echo "$SIG"; echo "::error::APK is not signed with signature scheme $V."; exit 1; }; done
+            zipalign -c -P 16 -v 4 "$APK" > "$RUNNER_TEMP/zipalign.log" || { tail -20 "$RUNNER_TEMP/zipalign.log"; echo "::error::APK is not 16 KB zip-aligned."; exit 1; }
+            TARGET_SDK="$(aapt dump badging "$APK" | sed -n "s/.*targetSdkVersion:'\([0-9][0-9]*\)'.*/\1/p" | head -1)"
+            [ -n "$TARGET_SDK" ] || { echo "::error::Could not determine targetSdkVersion."; exit 1; }
+            if [ "$STORE_READY" = "true" ] && [ "$TARGET_SDK" -lt 36 ]; then echo "::error::PLAY_TARGET_API_TOO_LOW: APK targets API $TARGET_SDK; Google Play requires 36+."; exit 1; fi
+            aapt dump permissions "$APK" > "$WB_OUT/apk-permissions.txt"
+            aapt dump badging "$APK" > "$WB_OUT/apk-badging.txt"
+            aapt dump xmltree "$APK" AndroidManifest.xml > "$WB_OUT/apk-manifest-tree.txt"
+            ALLOW_16K="$(node -e "const c=JSON.parse(process.env.TWA_CONFIG||'{}');process.stdout.write(c.allow16kPageSizeOverride===true?'true':'false')")"
+            python3 "$GITHUB_WORKSPACE/.github/wybuild/android-quality-gates.py" "$APK" "$TARGET_SDK" "$ALLOW_16K"
+            cp "$WB_OUT/android-quality-report.json" "$DIST/"
+          fi
           ls -la "$DIST"
 
       - name: Digital Asset Links and store-readiness checks (Bubblewrap fallback)
@@ -1215,6 +1271,7 @@ jobs:
           # Google Play re-signs installs with its own app-signing key: list that fingerprint too, otherwise the address bar returns for Play installs
           PLAY_FP="$(python3 -c 'import json,os;print(json.load(open(os.environ["WB_OUT"]+"/wybuild-extras.json")).get("playSigningFingerprint",""))' 2>/dev/null || true)"
           FPS="\"$FP\""; [ -n "$PLAY_FP" ] && [ "$PLAY_FP" != "$FP" ] && FPS="$FPS, \"$PLAY_FP\""
+          if [ "$SIGN_MODE" != "remote" ] && [ "$USE_KEYSTORE" = "true" ]; then
           cat > "$DIST/assetlinks.json" <<JSON
           [{
             "relation": ["delegate_permission/common.handle_all_urls"],
@@ -1225,6 +1282,9 @@ jobs:
             }
           }]
           JSON
+          elif [ "$SIGN_MODE" = "remote" ] && [ -n "$PLAY_FP" ]; then
+            printf '%s\n' "$PLAY_FP" > "$DIST/play-signing-fingerprint.txt"
+          fi
           cp "$WB_OUT/twa-resolved.json" "$DIST/twa-config.json"
           cp "$WB_OUT/project/twa-manifest.json" "$DIST/twa-manifest.json"
           RC=0
@@ -1235,40 +1295,49 @@ jobs:
           { echo "- Target SDK: ${TSDK:-unknown}"; echo "- versionCode: $WYBUILD_VERSION_CODE (must be higher than every build already uploaded to Play)"; } >> "$DIST/store-readiness.md"
           if [ -n "$TSDK" ] && [ "$TSDK" -lt 35 ]; then echo "::warning::targetSdk $TSDK is below what Google Play currently accepts for new uploads. Update Bubblewrap (bubblewrap_version input) if Play Console rejects the bundle."; fi
           { echo "## WyBuild TWA: $WYBUILD_PACKAGE $WYBUILD_VERSION ($WYBUILD_VERSION_CODE)"; cat "$DIST/store-readiness.md"
-            echo; echo "### Digital Asset Links"; echo "Publish \`assetlinks.json\` at \`https://$WYBUILD_SOURCE_HOST/.well-known/assetlinks.json\` (no redirect):"; echo '```json'; cat "$DIST/assetlinks.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            if [ -f "$DIST/assetlinks.json" ]; then echo; echo "### Digital Asset Links"; echo "Publish \`assetlinks.json\` at \`https://$WYBUILD_SOURCE_HOST/.well-known/assetlinks.json\` (no redirect):"; echo '```json'; cat "$DIST/assetlinks.json"; echo '```'; fi; } >> "$GITHUB_STEP_SUMMARY"
           exit $RC
 
-      - name: Android API 34 emulator smoke test
+      - name: Validate the App Bundle with bundletool
+        if: ${{ env.OUTPUT == 'aab' || env.OUTPUT == 'both' }}
+        run: |
+          set -euo pipefail
+          OUTDIR="$GITHUB_WORKSPACE/.wybuild-out"
+          AAB="$(find "$OUTDIR/dist" -maxdepth 1 -name '*.aab' | head -1)"
+          test -n "$AAB" || { echo "::error::No App Bundle found to validate."; exit 1; }
+          java -jar "$WB_BUNDLETOOL" validate --bundle="$AAB" > "$OUTDIR/bundletool-validate.txt" 2>&1 || { cat "$OUTDIR/bundletool-validate.txt"; echo "::error::bundletool validate failed."; exit 1; }
+          echo passed > "$OUTDIR/bundletool-validate.status"
+          java -jar "$WB_BUNDLETOOL" dump manifest --bundle="$AAB" > "$OUTDIR/aab-manifest.xml"
+          java -jar "$WB_BUNDLETOOL" dump config --bundle="$AAB" > "$OUTDIR/dist/bundle-config.json"
+          ( umask 077; printf '%s' "$BUBBLEWRAP_KEYSTORE_PASSWORD" > "$RUNNER_TEMP/ks.pass"; printf '%s' "$BUBBLEWRAP_KEY_PASSWORD" > "$RUNNER_TEMP/key.pass" )
+          trap 'rm -f "$RUNNER_TEMP/ks.pass" "$RUNNER_TEMP/key.pass"' EXIT
+          rm -f "$OUTDIR/app.apks"
+          java -jar "$WB_BUNDLETOOL" build-apks --bundle="$AAB" --output="$OUTDIR/app.apks" --ks="$WB_KEYSTORE_PATH" --ks-key-alias="$WB_KEY_ALIAS" \
+            --ks-pass="file:$RUNNER_TEMP/ks.pass" --key-pass="file:$RUNNER_TEMP/key.pass"
+          java -jar "$WB_BUNDLETOOL" get-size total --apks="$OUTDIR/app.apks" > "$OUTDIR/aab-size.csv"
+          ALLOW_16K="$(node -e "const c=JSON.parse(process.env.TWA_CONFIG||'{}');process.stdout.write(c.allow16kPageSizeOverride===true?'true':'false')")"
+          python3 .github/wybuild/android-quality-gates.py --aab "$AAB" "$ALLOW_16K"
+          cp "$OUTDIR/android-quality-report.json" "$OUTDIR/dist/"
+
+      - name: Enable KVM for the emulator
+        if: ${{ env.WYBUILD_ENGINE == 'capacitor' && fromJSON(inputs.twa_config).emulatorSmokeTest != false }}
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Android API 35 emulator smoke test
         if: ${{ env.WYBUILD_ENGINE == 'capacitor' && fromJSON(inputs.twa_config).emulatorSmokeTest != false }}
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 34
+          api-level: 35
+          target: google_apis
           arch: x86_64
           profile: pixel_2
           disable-animations: true
-          script: |
-            set -euo pipefail
-            APK="$(find android/app/build/outputs/apk -path '*/release/*.apk' -type f | head -1)"
-            test -n "$APK" || { echo "::error::Emulator smoke test cannot find the release APK produced for inspection. Check the Gradle assembleRelease output."; exit 1; }
-            PACKAGE="$(node -p 'require("./.wybuild-out/capacitor-meta.json").packageId')"
-            mkdir -p .wybuild-out/smoke
-            adb install -r "$APK"
-            adb shell monkey -p "$PACKAGE" 1
-            sleep 20
-            adb logcat -d -t 5000 > .wybuild-out/smoke/logcat.txt
-            if grep -E 'FATAL EXCEPTION|UnsatisfiedLinkError|Plugin not found' .wybuild-out/smoke/logcat.txt; then echo "::error::Android emulator smoke test found a fatal startup/native-plugin error. Inspect smoke-logcat.txt."; exit 1; fi
-            PID="$(adb shell pidof "$PACKAGE" | tr -d '\r' || true)"
-            test -n "$PID" || { echo "::error::Android app process exited during the 20-second emulator smoke test."; exit 1; }
-            if [ -s .wybuild-out/native-libs.txt ]; then
-              adb shell cat "/proc/$PID/maps" > .wybuild-out/smoke/native-maps.txt || { echo "::error::Could not inspect the app process native mappings. Add a native-engine startup marker/status endpoint and expose it to the emulator smoke test."; exit 1; }
-              while IFS= read -r LIB; do
-                [ -n "$LIB" ] || continue
-                grep -q "lib$LIB.so" .wybuild-out/smoke/native-maps.txt || { echo "::error::Native plugin library lib$LIB.so is packaged but was not loaded by the running app. Check plugin registration and native engine startup."; exit 1; }
-              done < .wybuild-out/native-libs.txt
-            fi
-            adb shell screencap -p /sdcard/wybuild-smoke.png
-            adb pull /sdcard/wybuild-smoke.png .wybuild-out/smoke/screenshot.png
-            echo "Emulator smoke test passed: process $PID remained alive for 20 seconds."
+          # The action runs each script line in its own shell, so the logic lives in one file.
+          script: bash .github/wybuild/android-smoke.sh
+
       - name: Upload emulator smoke evidence
         if: ${{ always() && env.WYBUILD_ENGINE == 'capacitor' }}
         uses: actions/upload-artifact@v5
@@ -1328,7 +1397,7 @@ jobs:
           mkdir -p "$DIST"
           find android/app/build/outputs/mapping -name mapping.txt -type f -exec cp {} "$DIST/mapping.txt" \; 2>/dev/null || true
           find android/app/build/outputs/native-debug-symbols -type f -name '*.zip' -exec cp {} "$DIST/" \; 2>/dev/null || true
-          find android/app/build/reports/lint-results-release.html -type f -exec cp {} "$DIST/lint-results-release.html" \; 2>/dev/null || true
+          find android/app/build/reports -type f -name 'lint-results*Release.html' -o -type f -name 'lint-results-release.html' 2>/dev/null | head -1 | xargs -r -I{} cp {} "$DIST/lint-results-release.html"
           find android/app/build/outputs -type f -name '*.so' -print0 2>/dev/null | tar --null -czf "$DIST/native-debug-libs.tar.gz" --files-from - 2>/dev/null || true
 
       - name: Upload artifacts

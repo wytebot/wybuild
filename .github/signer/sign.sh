@@ -119,12 +119,15 @@ done
 # ---------------------------------------------------------------- 7. companion files (nothing key-dependent is copied from the build)
 while IFS= read -r -d '' f; do
   n="$(basename "$f")"
-  case "$n" in *.apk|*.aab|assetlinks.json|store-readiness.md|apksigner.txt|jarsigner.txt|fullscreen-check.md|signing-report.md|SHA256SUMS.txt) continue ;; esac
+  case "$n" in *.apk|*.aab|assetlinks.json|play-signing-fingerprint.txt|store-readiness.md|apksigner.txt|jarsigner.txt|fullscreen-check.md|signing-report.md|SHA256SUMS.txt) continue ;; esac
   [ -e "$SIGN_OUT/$n" ] || cp "$f" "$SIGN_OUT/$n"
 done < <(find "$WORK/in" -type f -print0)
 if [[ "$PKG" =~ ^[A-Za-z][A-Za-z0-9_.]*$ ]]; then
-  jq -n --arg pkg "$PKG" --arg fp "$EXPECT_FP" \
-    '[{relation:["delegate_permission/common.handle_all_urls"], target:{namespace:"android_app", package_name:$pkg, sha256_cert_fingerprints:[$fp]}}]' > "$SIGN_OUT/assetlinks.json"
+  # Optional Google Play app-signing certificate (public value), accepted only in exact SHA-256 form.
+  PLAY_FP="$(find "$WORK/in" -type f -name play-signing-fingerprint.txt -exec head -1 {} \; | head -1 | tr -d '\r' | tr 'a-f' 'A-F')"
+  [[ "$PLAY_FP" =~ ^([0-9A-F]{2}:){31}[0-9A-F]{2}$ ]] || PLAY_FP=""
+  jq -n --arg pkg "$PKG" --arg fp "$EXPECT_FP" --arg play "$PLAY_FP" \
+    '[{relation:["delegate_permission/common.handle_all_urls"], target:{namespace:"android_app", package_name:$pkg, sha256_cert_fingerprints:([$fp, $play] | map(select(length > 0)) | unique)}}]' > "$SIGN_OUT/assetlinks.json"
   echo "- Digital Asset Links for the Trusted Web Activity shell: \`assetlinks.json\` lists this certificate for \`$PKG\`" >> "$REPORT"
 fi
 ( cd "$SIGN_OUT" && sha256sum -- *.apk *.aab 2>/dev/null > SHA256SUMS.txt || true )

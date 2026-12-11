@@ -3,12 +3,114 @@
 import json, os, re, shutil, sys
 from pathlib import Path
 
-project = Path(sys.argv[1]).resolve()
+ALIGN_ONLY = '--align-sdk' in sys.argv
+project = Path([a for a in sys.argv[1:] if not a.startswith('--')][0]).resolve()
 config = json.loads(os.environ.get('TWA_CONFIG', '{}') or '{}')
 manifest = project / 'app/src/main/AndroidManifest.xml'
-gradle = project / 'app/build.gradle'
-root_gradle = project / 'build.gradle'
+def pick_gradle(base):
+    return base.with_name(base.name + '.kts') if not base.exists() and base.with_name(base.name + '.kts').exists() else base
+gradle = pick_gradle(project / 'app/build.gradle')
+root_gradle = pick_gradle(project / 'build.gradle')
+KTS = gradle.name.endswith('.kts')
 ks = Path(os.environ.get('WB_KEYSTORE_PATH', ''))
+
+# ---- Google Play baseline: compileSdk/targetSdk 36 with a compatible AGP and Gradle wrapper.
+PLAY_SDK = 36
+# AGP minor -> (AGP to write when bumping, minimum Gradle wrapper)
+AGP_BUMP = '8.9.1'
+AGP_MIN_GRADLE = {9: '8.11.1', 10: '8.11.1', 11: '8.13', 12: '8.13', 13: '8.13'}
+SDK_FIX = 'Set compileSdk = 36 and targetSdk = 36, use Android Gradle Plugin 8.9.1+ and Gradle wrapper 8.11.1+ in the committed android/ project, then rebuild.'
+
+def version_tuple(v):
+    return tuple(int(x) for x in re.findall(r'\d+', v)[:3]) + (0,) * (3 - len(re.findall(r'\d+', v)[:3]))
+
+def align_sdk(base):
+    """Raise standard literal SDK/AGP/wrapper declarations. All edits are computed first and written only if every one is safe."""
+    texts, changed, notes = {}, set(), []
+    def read(rel):
+        f = base / rel
+        if f not in texts and f.is_file():
+            texts[f] = f.read_text(encoding='utf-8')
+        return texts.get(f)
+    def sub(rel, pattern, replacement):
+        old = read(rel)
+        if old is None: return 0
+        new, n = re.subn(pattern, replacement, old)
+        if new != old:
+            texts[base / rel] = new; changed.add(base / rel)
+        return n
+    app_files = [r for r in ('app/build.gradle', 'app/build.gradle.kts') if (base / r).is_file()]
+    if not app_files: return []
+    app_rel = app_files[0]
+    app_text = read(app_rel)
+    var_text = read('variables.gradle') or ''
+    for key in ('compileSdk', 'targetSdk'):
+        decl = re.search(r'(?m)^[ \t]*' + key + r'(?:Version)?(?![A-Za-z])[ \t]*(?:=|\(|[ \t])[ \t]*([^\n/]+)', app_text)
+        if not decl:
+            notes.append(f'warning:Could not find {key} in {app_rel}; the built APK is still checked for target API 36.')
+            continue
+        value = decl.group(1).strip().rstrip(')').strip()
+        if value.isdigit():
+            if int(value) < PLAY_SDK:
+                sub(app_rel, r'(?m)^([ \t]*' + key + r'(?:Version)?(?![A-Za-z])[ \t]*(?:=[ \t]*|\([ \t]*|[ \t]+))\d+', lambda m: m.group(1) + str(PLAY_SDK))
+                notes.append(f'notice:{app_rel}: {key} {value} -> {PLAY_SDK}')
+            continue
+        name = key + 'Version'
+        found = re.search(r'\b' + name + r'\s*=\s*(\d+)', var_text)
+        if name in value and found:
+            if int(found.group(1)) < PLAY_SDK:
+                sub('variables.gradle', r'(\b' + name + r'\s*=\s*)\d+', lambda m: m.group(1) + str(PLAY_SDK))
+                notes.append(f'notice:variables.gradle: {name} {found.group(1)} -> {PLAY_SDK}')
+        else:
+            notes.append(f'warning:{key} in {app_rel} is an expression WyBuild cannot resolve ({value}); make sure it evaluates to {PLAY_SDK}+.')
+    # Android Gradle Plugin: classpath, plugins DSL or version catalog.
+    agp_sources = [
+        (r, p) for r in ('build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts')
+        for p in (r'(com\.android\.tools\.build:gradle:)([0-9][0-9A-Za-z.\-]*)',
+                  r'(com\.android\.(?:application|library)["\']\)?\s+version\s+["\'])([0-9][0-9A-Za-z.\-]*)')
+    ]
+    catalog = read('gradle/libs.versions.toml')
+    if catalog:
+        ref = re.search(r'(?:com\.android\.application|com\.android\.tools\.build:gradle)"[^\n}]*version\.ref\s*=\s*"([\w.\-]+)"', catalog)
+        if ref:
+            agp_sources.append(('gradle/libs.versions.toml', r'(?m)^(\s*' + re.escape(ref.group(1)) + r'\s*=\s*")([0-9][0-9A-Za-z.\-]*)'))
+    found_agp = []
+    for rel, pattern in agp_sources:
+        text = read(rel)
+        if text:
+            found_agp += [(rel, pattern, m.group(2)) for m in re.finditer(pattern, text)]
+    effective = None
+    for rel, pattern, current in found_agp:
+        v = version_tuple(current)
+        if v[0] != 8 or v[1] > 13:
+            raise SystemExit(f'AGP_UNSUPPORTED: {rel} uses Android Gradle Plugin {current}; WyBuild builds API 36 with AGP 8.9-8.13. {SDK_FIX}')
+        if v < (8, 9, 0):
+            sub(rel, pattern, lambda m: m.group(1) + AGP_BUMP if version_tuple(m.group(2)) < (8, 9, 0) else m.group(0))
+            notes.append(f'notice:{rel}: Android Gradle Plugin {current} -> {AGP_BUMP}')
+            v = version_tuple(AGP_BUMP)
+        effective = max(effective or v, v)
+    if not found_agp:
+        notes.append('warning:Could not read the Android Gradle Plugin version; compileSdk 36 needs AGP 8.9.1+.')
+    wrapper = 'gradle/wrapper/gradle-wrapper.properties'
+    wtext = read(wrapper)
+    wm = re.search(r'gradle-([0-9.]+)-(?:bin|all)\.zip', wtext or '')
+    if effective and wm:
+        need = AGP_MIN_GRADLE[effective[1]]
+        if version_tuple(wm.group(1)) < version_tuple(need):
+            if re.search(r'(?m)^\s*distributionSha256Sum\s*=', wtext):
+                raise SystemExit(f'GRADLE_UNSUPPORTED: Gradle {wm.group(1)} is older than {need}, and the wrapper pins distributionSha256Sum, which WyBuild will not remove or invent. Run ./gradlew wrapper --gradle-version {need} locally and commit the result.')
+            sub(wrapper, r'gradle-[0-9.]+-(bin|all)\.zip', lambda m: f'gradle-{need}-{m.group(1)}.zip')
+            notes.append(f'notice:{wrapper}: Gradle {wm.group(1)} -> {need}')
+    for f in changed:
+        f.write_text(texts[f], encoding='utf-8')
+    for note in notes:
+        level, message = note.split(':', 1)
+        print(f'::{level}::WyBuild API {PLAY_SDK} alignment: {message}')
+    return [n.split(':', 1)[1] for n in notes if n.startswith('notice:')]
+
+sdk_patches = align_sdk(project)
+if ALIGN_ONLY:
+    sys.exit(0)
 
 def add_permissions(path, names):
     txt = path.read_text(encoding='utf-8')
@@ -164,7 +266,6 @@ import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
-import java.io.File;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 
@@ -185,8 +286,6 @@ public class WyBuildDownloadsPlugin extends Plugin {
       if (name.length() > 150) name = name.substring(0, 150);
       if (name.isEmpty() || ".".equals(name) || "..".equals(name)) name = "download.bin";
       String folder = folderFor(call.getString("category", "generic"));
-      File parent = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), folder);
-      if (!parent.exists() && !parent.mkdirs()) { call.reject("Could not create the WyBuild Downloads folder", "DOWNLOAD_FOLDER_FAILED"); return; }
       DownloadManager manager = (DownloadManager) getContext().getSystemService(Context.DOWNLOAD_SERVICE);
       if (manager == null) { call.reject("Android Download Manager is unavailable", "DOWNLOAD_MANAGER_UNAVAILABLE"); return; }
       DownloadManager.Request request = new DownloadManager.Request(uri);
@@ -195,11 +294,15 @@ public class WyBuildDownloadsPlugin extends Plugin {
       request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
       request.setAllowedOverMetered(true);
       request.setAllowedOverRoaming(false);
-      request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, folder + "/" + name);
+      // Android 10+: DownloadManager creates the public subfolders itself (java.io.File is blocked by scoped storage).
+      // Android 9 and older would need WRITE_EXTERNAL_STORAGE, so keep the file in the app's own external folder instead.
+      boolean publicDownloads = Build.VERSION.SDK_INT >= 29;
+      if (publicDownloads) request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, folder + "/" + name);
+      else request.setDestinationInExternalFilesDir(getContext(), Environment.DIRECTORY_DOWNLOADS, folder + "/" + name);
       String mime = call.getString("mimeType", "application/octet-stream");
       if (mime != null && mime.matches("[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+")) request.setMimeType(mime);
       long id = manager.enqueue(request);
-      JSObject out = new JSObject(); out.put("requestId", id); out.put("filename", name); out.put("folder", "Downloads/" + folder); out.put("status", "queued");
+      JSObject out = new JSObject(); out.put("requestId", id); out.put("filename", name); out.put("folder", (publicDownloads ? "Downloads/" : "App files/Download/") + folder); out.put("status", "queued");
       call.resolve(out);
     } catch (Exception e) { call.reject("Android could not start this download", "DOWNLOAD_ENQUEUE_FAILED", e); }
   }
@@ -357,7 +460,8 @@ if existing_abis and not set(abi_filters).issubset(existing_abis):
     print('::warning::WyBuild ABI selection differs from committed Gradle ABI filters. The committed Gradle ABI filters are retained; update app/build.gradle if the mismatch is unintended.')
     abi_filters = sorted(existing_abis & allowed_abis) or abi_filters
 elif not existing_abis:
-    ndk_block = "ndk { abiFilters " + ', '.join("'" + a + "'" for a in abi_filters) + " }"
+    ndk_block = ("ndk { abiFilters += listOf(" + ', '.join('"' + a + '"' for a in abi_filters) + ") }" if KTS
+                 else "ndk { abiFilters " + ', '.join("'" + a + "'" for a in abi_filters) + " }")
     if re.search(r'defaultConfig\s*\{', gradle_text):
         gradle_text = re.sub(r'(defaultConfig\s*\{)', r'\1\n        ' + ndk_block, gradle_text, count=1)
         patch_log.append('Added ABI filters: ' + ', '.join(abi_filters))
@@ -379,9 +483,7 @@ shrink = config.get('shrinkResources', True) is not False
 build_types_match = re.search(r'buildTypes\s*\{', gradle_text)
 release_match = None
 if build_types_match:
-    candidate = re.search(r'release\s*\{', gradle_text[build_types_match.end():])
-    if candidate:
-        release_match = re.search(r'release\s*\{', gradle_text[build_types_match.end():])
+    release_match = re.compile(r'(?:\brelease|(?:getByName|named)\(\s*"release"\s*\))\s*\{').search(gradle_text, build_types_match.end())
 if release_match:
     # Update only buildTypes.release, not signingConfigs.release or product flavor blocks.
     start = release_match.end(); depth = 1; i = start
@@ -390,20 +492,29 @@ if release_match:
         elif gradle_text[i] == '}': depth -= 1
         i += 1
     body = gradle_text[start:i-1]
-    body = re.sub(r'(?m)^\s*minifyEnabled\s+\w+\s*;?\s*$', '', body)
-    body = re.sub(r'(?m)^\s*shrinkResources\s+\w+\s*;?\s*$', '', body)
-    body = re.sub(r'(?m)^\s*ndk\s*\{\s*debugSymbolLevel\s+[\"\']FULL[\"\']\s*\}\s*$', '', body)
-    body = body.rstrip() + f"\n            minifyEnabled {str(minify).lower()}\n            shrinkResources {str(shrink and minify).lower()}\n            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'\n            ndk {{ debugSymbolLevel 'FULL' }}\n        "
+    body = re.sub(r'(?m)^\s*(?:isMinifyEnabled|minifyEnabled|isShrinkResources|shrinkResources)\b[^\n]*$', '', body)
+    body = re.sub(r'(?m)^\s*ndk\s*\{\s*debugSymbolLevel\s*=?\s*["\']FULL["\']\s*\}\s*$', '', body)
+    shrunk = str(shrink and minify).lower()
+    if KTS:
+        lines = [f'isMinifyEnabled = {str(minify).lower()}', f'isShrinkResources = {shrunk}', 'ndk { debugSymbolLevel = "FULL" }']
+        if 'proguard-rules.pro' not in body:
+            lines.insert(2, 'proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")')
+    else:
+        lines = [f'minifyEnabled {str(minify).lower()}', f'shrinkResources {shrunk}', "ndk { debugSymbolLevel 'FULL' }"]
+        if 'proguard-rules.pro' not in body:
+            lines.insert(2, "proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'")
+    body = body.rstrip() + ''.join('\n            ' + line for line in lines) + '\n        '
     gradle_text = gradle_text[:start] + body + gradle_text[i-1:]
     patch_log.append(f'Release R8 minify={minify}, resource shrinking={shrink and minify}; native debug symbols FULL')
 else:
     print('::warning::No buildTypes.release block was found; WyBuild did not inject R8 settings or native debug symbols. Add android.buildTypes.release to app/build.gradle.')
 
 if re.search(r'versionCode\s*=?\s*\d+', gradle_text):
-    gradle_text = re.sub(r'versionCode\s*=?\s*\d+', f"versionCode {int(meta.get('versionCode', 1))}", gradle_text, count=1)
+    gradle_text = re.sub(r'versionCode\s*=?\s*\d+', f"versionCode {'= ' if KTS else ''}{int(meta.get('versionCode', 1))}", gradle_text, count=1)
 if re.search(r'versionName\s*=?\s*[\"\'][^\"\']*[\"\']', gradle_text):
-    gradle_text = re.sub(r'versionName\s*=?\s*[\"\'][^\"\']*[\"\']', f'versionName "{str(meta.get("versionName", "1.0.0"))}"', gradle_text, count=1)
+    gradle_text = re.sub(r'versionName\s*=?\s*[\"\'][^\"\']*[\"\']', f'versionName {"= " if KTS else ""}"{str(meta.get("versionName", "1.0.0"))}"', gradle_text, count=1)
 gradle.write_text(gradle_text, encoding='utf-8')
+patch_log = sdk_patches + patch_log
 if patch_log:
     patch_report = Path(os.environ.get('GITHUB_WORKSPACE','')) / '.wybuild-out' / 'applied-patches.txt'
     patch_report.parent.mkdir(parents=True, exist_ok=True)
@@ -425,7 +536,34 @@ props.write_text('\n'.join([
 ]) + '\n', encoding='utf-8')
 
 g = gradle.read_text(encoding='utf-8')
-if 'wybuild-signing.properties' not in g:
+if 'wybuild-signing.properties' not in g and KTS:
+    signing = '''
+// Added by WyBuild: release builds use the same stable upload key for app updates.
+val wybuildSigningFile = rootProject.file("wybuild-signing.properties")
+val wybuildSigning = Properties()
+if (wybuildSigningFile.exists()) { wybuildSigningFile.inputStream().use { wybuildSigning.load(it) } }
+android {
+    signingConfigs {
+        maybeCreate("release").apply {
+            if (wybuildSigningFile.exists()) {
+                storeFile = rootProject.file(wybuildSigning.getProperty("storeFile"))
+                storePassword = wybuildSigning.getProperty("storePassword")
+                keyAlias = wybuildSigning.getProperty("keyAlias")
+                keyPassword = wybuildSigning.getProperty("keyPassword")
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+                enableV4Signing = false
+            }
+        }
+    }
+    buildTypes {
+        getByName("release") { signingConfig = signingConfigs.getByName("release") }
+    }
+}
+'''
+    gradle.write_text('import java.util.Properties\n' + g + signing, encoding='utf-8')
+elif 'wybuild-signing.properties' not in g:
     signing = '''\n// Added by WyBuild: release builds use the same stable upload key for app updates.\ndef wybuildSigningFile = rootProject.file("wybuild-signing.properties")\ndef wybuildSigning = new java.util.Properties()\nif (wybuildSigningFile.exists()) { wybuildSigning.load(new FileInputStream(wybuildSigningFile)) }\nandroid {\n    signingConfigs {\n        release {\n            if (wybuildSigningFile.exists()) {\n                storeFile rootProject.file(wybuildSigning['storeFile'])\n                storePassword wybuildSigning['storePassword']\n                keyAlias wybuildSigning['keyAlias']\n                keyPassword wybuildSigning['keyPassword']\n                enableV1Signing = true\n                enableV2Signing = true\n                enableV3Signing = true\n                enableV4Signing = false\n            }\n        }\n    }\n    buildTypes {\n        release { signingConfig signingConfigs.release }\n    }\n}\n'''
     # Keep imports at the top; Groovy allows imports before statements only.
     g += signing
@@ -699,6 +837,133 @@ public class WyBuildPermissionsPlugin extends Plugin {
 '''.replace('__PACKAGE__', package_name)
     plugin_file.write_text(plugin_source, encoding='utf-8')
 
+# A committed lint baseline / lint.xml is honoured even if the Gradle file does not reference it yet.
+if config.get('qualityGates') is not False:
+    _g = gradle.read_text(encoding='utf-8')
+    _lint = []
+    if (project / 'app/lint-baseline.xml').is_file() and not re.search(r'\bbaseline\b', _g):
+        _lint.append('baseline = file("lint-baseline.xml")')
+    if (project / 'app/lint.xml').is_file() and 'lintConfig' not in _g:
+        _lint.append('lintConfig = file("lint.xml")')
+    if _lint and '// WyBuild lint' not in _g:
+        gradle.write_text(_g + '\n// WyBuild lint\nandroid {\n    lint {\n        ' + '\n        '.join(_lint + ['abortOnError = true']) + '\n    }\n}\n', encoding='utf-8')
+        print('::notice::WyBuild patch: wired committed Android Lint baseline/config.')
+
+# Android Photo Picker: one-off photo/video selection without any READ_MEDIA_* permission.
+for main_activity in sorted([*java_root.rglob('MainActivity.java'), *java_root.rglob('MainActivity.kt')]):
+    package_match = re.search(r'^package\s+([\w.]+)\s*;?', main_activity.read_text(encoding='utf-8'), re.M)
+    if not package_match: continue
+    package_name = package_match.group(1)
+    plugin_dir = java_root / Path(*package_name.split('.')) / 'wybuild'
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    (plugin_dir / 'WyBuildMediaPlugin.java').write_text(r'''package __PACKAGE__.wybuild;
+
+import android.app.Activity;
+import android.content.ClipData;
+import android.content.Intent;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.Build;
+import android.provider.MediaStore;
+import android.provider.OpenableColumns;
+import androidx.activity.result.ActivityResult;
+import com.getcapacitor.JSArray;
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.ActivityCallback;
+import com.getcapacitor.annotation.CapacitorPlugin;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.util.ArrayList;
+import java.util.List;
+
+@CapacitorPlugin(name = "WyBuildMedia")
+public class WyBuildMediaPlugin extends Plugin {
+  @PluginMethod public void pick(PluginCall call) {
+    String type = call.getString("type", "image");
+    boolean multiple = Boolean.TRUE.equals(call.getBoolean("multiple", false));
+    String mime = "video".equals(type) ? "video/*" : "all".equals(type) ? "*/*" : "image/*";
+    Intent intent;
+    if (Build.VERSION.SDK_INT >= 33) {
+      intent = new Intent(MediaStore.ACTION_PICK_IMAGES);
+      if (!"all".equals(type)) intent.setType(mime);
+      if (multiple) intent.putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, Math.min(10, MediaStore.getPickImagesMaxLimit()));
+    } else {
+      intent = new Intent(Intent.ACTION_GET_CONTENT);
+      intent.addCategory(Intent.CATEGORY_OPENABLE);
+      intent.setType(mime);
+      if ("all".equals(type)) intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"image/*", "video/*"});
+      intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multiple);
+    }
+    try { startActivityForResult(call, intent, "picked"); }
+    catch (Exception e) { call.reject("No photo picker is available on this device", "PICKER_UNAVAILABLE", e); }
+  }
+  @ActivityCallback private void picked(PluginCall call, ActivityResult result) {
+    if (call == null) return;
+    Intent data = result.getData();
+    final List<Uri> uris = new ArrayList<>();
+    if (result.getResultCode() == Activity.RESULT_OK && data != null) {
+      ClipData clip = data.getClipData();
+      if (clip != null) for (int i = 0; i < clip.getItemCount() && i < 10; i++) uris.add(clip.getItemAt(i).getUri());
+      else if (data.getData() != null) uris.add(data.getData());
+    }
+    getBridge().execute(() -> {
+      try {
+        JSArray files = new JSArray();
+        for (Uri uri : uris) files.put(copyToCache(uri));
+        JSObject out = new JSObject(); out.put("files", files); out.put("cancelled", uris.isEmpty()); call.resolve(out);
+      } catch (Exception e) { call.reject("Could not read the selected media", "PICKER_READ_FAILED", e); }
+    });
+  }
+  private JSObject copyToCache(Uri uri) throws Exception {
+    String name = "media";
+    try (Cursor c = getContext().getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+      if (c != null && c.moveToFirst() && c.getString(0) != null) name = c.getString(0);
+    }
+    name = name.replaceAll("[^A-Za-z0-9._-]", "_");
+    if (name.length() > 100) name = name.substring(name.length() - 100);
+    File dir = new File(getContext().getCacheDir(), "wybuild-picked");
+    if (!dir.isDirectory() && !dir.mkdirs()) throw new java.io.IOException("cache unavailable");
+    File out = new File(dir, System.nanoTime() + "-" + name);
+    try (InputStream in = getContext().getContentResolver().openInputStream(uri); OutputStream os = new FileOutputStream(out)) {
+      byte[] buffer = new byte[65536];
+      for (int n; (n = in.read(buffer)) > 0; ) os.write(buffer, 0, n);
+    }
+    JSObject file = new JSObject();
+    file.put("path", Uri.fromFile(out).toString()); file.put("name", name);
+    file.put("mimeType", getContext().getContentResolver().getType(uri)); file.put("size", out.length());
+    return file;
+  }
+}
+'''.replace('__PACKAGE__', package_name), encoding='utf-8')
+
+# Digital Asset Links for Capacitor App Links. Only a real release certificate is ever written.
+if 'deeplinks' in (config.get('nativeFeatures') or []):
+    from urllib.parse import urlparse
+    import subprocess
+    out_dir = Path(os.environ.get('GITHUB_WORKSPACE', '.')) / '.wybuild-out' / 'dist'
+    play_fp = str(config.get('playSigningFingerprint') or '').replace(':', '').strip().upper()
+    play_fp = ':'.join(play_fp[i:i+2] for i in range(0, 64, 2)) if re.fullmatch(r'[0-9A-F]{64}', play_fp) else ''
+    if os.environ.get('SIGN_MODE') == 'remote':
+        out_dir.mkdir(parents=True, exist_ok=True)
+        if play_fp: (out_dir / 'play-signing-fingerprint.txt').write_text(play_fp + '\n', encoding='utf-8')
+        print('::notice::assetlinks.json will be written by the signing service with the release certificate.')
+    elif os.environ.get('USE_KEYSTORE') == 'false':
+        print('::warning::assetlinks.json was not generated: a temporary test key is not a release certificate. Upload your release keystore and rebuild.')
+    elif urlparse(str(config.get('webUrl') or '')).hostname:
+        listing = subprocess.run(['keytool', '-list', '-v', '-keystore', str(ks), '-alias', os.environ.get('WB_KEY_ALIAS', ''), '-storepass:env', 'BUBBLEWRAP_KEYSTORE_PASSWORD'], capture_output=True, text=True).stdout
+        fp = re.search(r'SHA-?256:\s*([0-9A-Fa-f:]{95})', listing)
+        if not fp:
+            raise SystemExit('Deep links need assetlinks.json, but the release certificate SHA-256 could not be read from the keystore.')
+        prints = [fp.group(1).upper()] + ([play_fp] if play_fp and play_fp != fp.group(1).upper() else [])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / 'assetlinks.json').write_text(json.dumps([{'relation': ['delegate_permission/common.handle_all_urls'], 'target': {'namespace': 'android_app', 'package_name': meta.get('packageId') or config.get('packageId'), 'sha256_cert_fingerprints': prints}}], indent=2) + '\n', encoding='utf-8')
+        print('assetlinks.json generated; publish it at /.well-known/assetlinks.json on every linked host.')
+
 # Register all generated custom plugins in one MainActivity.onCreate method. Keeping this
 # in one place prevents duplicate onCreate methods when contacts and share-target are both enabled.
 for main_activity in (project / 'app/src/main/java').rglob('MainActivity.java'):
@@ -718,6 +983,12 @@ for main_activity in (project / 'app/src/main/java').rglob('MainActivity.java'):
         if import_line not in source:
             source = source.replace('import com.getcapacitor.BridgeActivity;', 'import com.getcapacitor.BridgeActivity;\n' + import_line)
         plugin_registrations.append('        registerPlugin(WyBuildPermissionsPlugin.class);')
+    media_plugin = main_activity.parent / 'wybuild' / 'WyBuildMediaPlugin.java'
+    if media_plugin.exists():
+        import_line = 'import ' + '.'.join(media_plugin.relative_to(project / 'app/src/main/java').with_suffix('').parts) + ';'
+        if import_line not in source:
+            source = source.replace('import com.getcapacitor.BridgeActivity;', 'import com.getcapacitor.BridgeActivity;\n' + import_line)
+        plugin_registrations.append('        registerPlugin(WyBuildMediaPlugin.class);')
     if contacts_plugin.exists():
         import_line = 'import ' + '.'.join(contacts_plugin.relative_to(project / 'app/src/main/java').with_suffix('').parts) + ';'
         if import_line not in source:
@@ -728,26 +999,84 @@ for main_activity in (project / 'app/src/main/java').rglob('MainActivity.java'):
             source = source.replace('import com.getcapacitor.BridgeActivity;', 'import com.getcapacitor.BridgeActivity;\nimport com.wybuild.sharetarget.WyBuildShareTargetPlugin;')
         plugin_registrations.append('        registerPlugin(WyBuildShareTargetPlugin.class);')
     if plugin_registrations:
-        # Accept `onCreate(Bundle b)` as well as `onCreate(android.os.Bundle b)`: projects that ship their own native plugin
-        # (for example DfoxAudioPlugin) already override onCreate, and a second override would not compile.
-        on_create = re.search(r'(?:public\s+)?void\s+onCreate\s*\(\s*(?:android\.os\.)?Bundle\s+\w+\s*\)\s*\{', source)
-        if on_create:
+        # Find Bundle onCreate methods even when the project uses annotations, final parameters,
+        # fully-qualified Bundle types or a throws clause. The old narrow regex missed these forms
+        # and could append a second lifecycle override to a native MainActivity.
+        declarations = list(re.finditer(r'\bvoid\s+onCreate\s*\(([^)]*)\)\s*(?:throws\s+[^\{]+)?\{', source))
+        bundle_methods = [m for m in declarations if re.search(r'(?:^|[.\s])Bundle\s+\w+\s*$', m.group(1))]
+
+        def method_end(text, opening):
+            depth = 1
+            i = opening
+            in_string = None
+            escaped = False
+            while i < len(text):
+                ch = text[i]
+                if in_string:
+                    if escaped: escaped = False
+                    elif ch == '\\': escaped = True
+                    elif ch == in_string: in_string = None
+                elif ch in ('"', "'"): in_string = ch
+                elif ch == '{': depth += 1
+                elif ch == '}':
+                    depth -= 1
+                    if depth == 0: return i + 1
+                i += 1
+            raise SystemExit('MainActivity has an unterminated onCreate method; repair its Java braces before building.')
+
+        if len(bundle_methods) > 1:
+            # Older WyBuild runs could append a generated lifecycle override beside the app's own
+            # onCreate. Preserve the app's custom method, move generated registrations into it,
+            # and remove only methods whose complete body is WyBuild boilerplate.
+            generated = []
+            for m in bundle_methods:
+                end = method_end(source, m.end())
+                body = source[m.end():end-1]
+                if re.fullmatch(r'[\s;]*(?:(?:registerPlugin\s*\([^;]+\)\s*;|super\.onCreate\s*\([^;]*\)\s*;|//[^\n]*|/\*[\s\S]*?\*/)[\s;]*)*', body):
+                    regs = re.findall(r'registerPlugin\s*\([^;]+\)\s*;', body)
+                    generated.append((m.start(), end, regs))
+            if not generated:
+                raise SystemExit(f'MainActivity contains {len(bundle_methods)} onCreate(Bundle) methods with custom logic. WyBuild will not delete application code; merge them into one method and rebuild.')
+            # Prefer an application-owned method when one exists; otherwise keep the first generated method.
+            generated_starts = {x[0] for x in generated}
+            keep = next((m for m in bundle_methods if m.start() not in generated_starts), bundle_methods[0])
+            merged_regs = []
+            for _, _, regs in generated:
+                for reg in regs:
+                    if reg not in merged_regs: merged_regs.append(reg)
+            remove_spans = [(a,b) for a,b,_ in generated if a != keep.start()]
+            for a,b in reversed(remove_spans):
+                source = source[:a] + source[b:]
+            declarations = list(re.finditer(r'\bvoid\s+onCreate\s*\(([^)]*)\)\s*(?:throws\s+[^\{]+)?\{', source))
+            bundle_methods = [m for m in declarations if re.search(r'(?:^|[.\s])Bundle\s+\w+\s*$', m.group(1))]
+            keep = next((m for m in bundle_methods if m.start() not in {a for a,_ in remove_spans}), bundle_methods[0])
+            keep_end = method_end(source, keep.end())
+            keep_body = source[keep.end():keep_end-1]
+            missing_regs = [r for r in merged_regs if r not in keep_body]
+            if missing_regs:
+                source = source[:keep.end()] + '\n        ' + '\n        '.join(missing_regs) + source[keep.end():]
+            declarations = list(re.finditer(r'\bvoid\s+onCreate\s*\(([^)]*)\)\s*(?:throws\s+[^\{]+)?\{', source))
+            bundle_methods = [m for m in declarations if re.search(r'(?:^|[.\s])Bundle\s+\w+\s*$', m.group(1))]
+            if len(bundle_methods) != 1:
+                raise SystemExit(f'WyBuild could not reduce MainActivity to one onCreate(Bundle) method (found {len(bundle_methods)}). Merge the lifecycle methods manually.')
+
+        if bundle_methods:
+            on_create = bundle_methods[0]
             body_start = on_create.end()
-            missing = []
-            for registration in plugin_registrations:
-                if registration.strip() not in source:
-                    missing.append(registration)
+            missing = [r for r in plugin_registrations if r.strip() not in source[body_start:method_end(source, body_start)-1]]
             if missing:
                 source = source[:body_start] + '\n' + '\n'.join(missing) + source[body_start:]
+        elif declarations:
+            raise SystemExit('MainActivity has an onCreate method whose parameter is not a supported Bundle signature. WyBuild will not create a duplicate lifecycle method; register WyBuild plugins in the existing method.')
         else:
             class_match = re.search(r'public class MainActivity extends BridgeActivity\s*\{', source)
-            if re.search(r'\bvoid\s+onCreate\s*\(', source):
-                raise SystemExit('MainActivity already declares an onCreate WyBuild cannot extend automatically. Register WyBuild plugins there or remove the custom override.')
             if class_match:
                 block = '\n    @Override\n    public void onCreate(android.os.Bundle savedInstanceState) {\n' + '\n'.join(plugin_registrations) + '\n        super.onCreate(savedInstanceState);\n    }\n'
                 if share_plugin.exists() and 'protected void onNewIntent(' not in source:
                     block += '    @Override\n    protected void onNewIntent(android.content.Intent intent) {\n        super.onNewIntent(intent);\n        setIntent(intent);\n    }\n'
                 source = source[:class_match.end()] + block + source[class_match.end():]
+            else:
+                raise SystemExit('Could not safely locate public MainActivity extends BridgeActivity; register WyBuild plugins manually rather than generating a duplicate lifecycle override.')
     main_activity.write_text(source, encoding='utf-8')
 
 # Kotlin MainActivity support for WyBuild-generated Java Capacitor plugins. Kotlin uses
@@ -762,6 +1091,7 @@ for main_activity in (project / 'app/src/main/java').rglob('MainActivity.kt'):
         (main_activity.parent / 'wybuild' / 'WyBuildDownloadsPlugin.java', f'{package_name}.wybuild.WyBuildDownloadsPlugin'),
         (main_activity.parent / 'wybuild' / 'WyBuildContactsPlugin.java', f'{package_name}.wybuild.WyBuildContactsPlugin'),
         (main_activity.parent / 'wybuild' / 'WyBuildPermissionsPlugin.java', f'{package_name}.wybuild.WyBuildPermissionsPlugin'),
+        (main_activity.parent / 'wybuild' / 'WyBuildMediaPlugin.java', f'{package_name}.wybuild.WyBuildMediaPlugin'),
         (project / 'app/src/main/java/com/wybuild/sharetarget/WyBuildShareTargetPlugin.java', 'com.wybuild.sharetarget.WyBuildShareTargetPlugin'),
     ]
     registrations = []
@@ -818,17 +1148,17 @@ if _cmake_lists or 'externalNativeBuild' in _g:
     if _ndk and not re.search(r'\bndkVersion\b', _g):
         _m = re.search(r'(?m)^android\s*\{', _g)
         if _m:
-            _g = _g[:_m.end()] + f'\n    ndkVersion "{_ndk}"' + _g[_m.end():]; _changed = True
+            _g = _g[:_m.end()] + f'\n    ndkVersion {"= " if KTS else ""}"{_ndk}"' + _g[_m.end():]; _changed = True
             print(f'Pinned ndkVersion {_ndk}')
     # Oboe is delivered as a prefab package; without prefab the CMake find_package(oboe) step fails.
     if re.search(r'com\.google\.oboe:oboe', _g) and not re.search(r'\bprefab\b', _g):
         _bf = re.search(r'(?m)^(\s*)buildFeatures\s*\{', _g)
         if _bf:
-            _g = _g[:_bf.end()] + '\n        prefab true' + _g[_bf.end():]
+            _g = _g[:_bf.end()] + ('\n        prefab = true' if KTS else '\n        prefab true') + _g[_bf.end():]
         else:
             _m = re.search(r'(?m)^android\s*\{', _g)
             if not _m: raise SystemExit('Could not find the android { } block in app/build.gradle to enable prefab for Oboe.')
-            _g = _g[:_m.end()] + '\n    buildFeatures { prefab true }' + _g[_m.end():]
+            _g = _g[:_m.end()] + ('\n    buildFeatures { prefab = true }' if KTS else '\n    buildFeatures { prefab true }') + _g[_m.end():]
         _changed = True
         print('Enabled buildFeatures.prefab for Oboe')
     if _changed:
@@ -882,6 +1212,8 @@ if source_google.exists():
                       for o in c.get('oauth_client', []) if o.get('client_type') == 1 and o.get('android_info')}
         if os.environ.get('SIGN_MODE') == 'remote':
             print('::notice::Release signing is done by WyBuild after this build; make sure its SHA-1 is registered in Firebase for ' + str(meta.get('packageId')) + '.')
+        elif os.environ.get('USE_KEYSTORE') == 'false':
+            print('::notice::This is a temporary test key, so its SHA-1 was not validated against Firebase.')
         elif ks.exists():
             out = subprocess.run(['keytool', '-list', '-v', '-keystore', str(ks), '-alias', os.environ.get('WB_KEY_ALIAS', ''), '-storepass', os.environ.get('BUBBLEWRAP_KEYSTORE_PASSWORD', '')], capture_output=True, text=True).stdout
             m = re.search(r'SHA1:\s*([0-9A-Fa-f:]+)', out)
@@ -899,18 +1231,19 @@ if source_google.exists():
             plugins_match = re.search(r'(?m)^\s*plugins\s*\{', rg)
             if plugins_match:
                 pos = plugins_match.end()
-                rg = rg[:pos] + "\n    id 'com.google.gms.google-services' version '4.4.2' apply false" + rg[pos:]
+                line = 'id("com.google.gms.google-services") version "4.4.2" apply false' if root_gradle.name.endswith('.kts') else "id 'com.google.gms.google-services' version '4.4.2' apply false"
+                rg = rg[:pos] + "\n    " + line + rg[pos:]
             else:
                 dep_match = re.search(r'(?s)(buildscript\s*\{.*?dependencies\s*\{)', rg)
                 if dep_match:
                     pos = dep_match.end()
-                    rg = rg[:pos] + "\n        classpath 'com.google.gms:google-services:4.4.2'" + rg[pos:]
+                    rg = rg[:pos] + '\n        classpath("com.google.gms:google-services:4.4.2")' + rg[pos:]
                 else:
-                    rg = "buildscript { repositories { google(); mavenCentral() }; dependencies { classpath 'com.google.gms:google-services:4.4.2' } }\n" + rg
+                    rg = 'buildscript {\n    repositories {\n        google()\n        mavenCentral()\n    }\n    dependencies {\n        classpath("com.google.gms:google-services:4.4.2")\n    }\n}\n' + rg
             root_gradle.write_text(rg, encoding='utf-8')
     g = gradle.read_text(encoding='utf-8')
     if 'com.google.gms.google-services' not in g:
-        g += "\napply plugin: 'com.google.gms.google-services'\n"
+        g += '\napply(plugin = "com.google.gms.google-services")\n' if KTS else "\napply plugin: 'com.google.gms.google-services'\n"
         gradle.write_text(g, encoding='utf-8')
 # Enable the Firebase Authentication plugin's Google provider. Without this the plugin's GoogleAuthProviderHandler is null and
 # sign-in crashes with "Attempt to invoke virtual method ... GoogleAuthProviderHandler.signIn ... on a null object reference".
