@@ -1,3 +1,5 @@
+> Superseded by IMPLEMENTATION-STATUS-v57.md.
+
 # WyBuild v55 implementation and verification status
 
 ## Delivered in this upgrade
