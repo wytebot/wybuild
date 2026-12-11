@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Github, KeyRound, ChevronDown, Loader2, Check, UserRound, ExternalLink } from 'lucide-react';
 import { App } from '@capacitor/app';
 import { Browser } from '@capacitor/browser';
@@ -17,6 +17,9 @@ export const LoginScreen: React.FC = () => {
   const [waitingNative, setWaitingNative] = useState(false);
   const [manualCode, setManualCode] = useState('');
   const [nativeBusy, setNativeBusy] = useState(false);
+  // Capacitor can deliver the same launch URL through both appUrlOpen and getLaunchUrl.
+  // A GitHub handoff code is single-use, so guard it before starting the exchange.
+  const handledNativeCodes = useRef<Set<string>>(new Set());
   // The APK built from this very app serves the UI from https://localhost with no server behind it, so /api links lead nowhere.
   const githubLoginUrl = selectedAccount ? `/api/auth/login?login=${encodeURIComponent(selectedAccount)}` : '/api/auth/login';
   const nativeApp = isNative();
@@ -29,6 +32,8 @@ export const LoginScreen: React.FC = () => {
       let parsed: URL; try { parsed = new URL(url); } catch { return; }
       if (parsed.protocol !== 'wybuild:' || parsed.hostname !== 'auth') return;
       const code = parsed.searchParams.get('code'); if (!code || !alive) return;
+      if (handledNativeCodes.current.has(code)) return;
+      handledNativeCodes.current.add(code);
       setNativeBusy(true); setError('');
       try { const { value: verifier } = await Preferences.get({ key: 'wybuild:pkceVerifier' }); if (!verifier) throw new Error('This sign-in request expired. Please start again.'); await api.exchangeNativeCode(code, verifier); await Preferences.remove({ key: 'wybuild:pkceVerifier' }); await Browser.close().catch(() => {}); window.location.reload(); }
       catch (err) { setError(err instanceof Error ? err.message : 'Could not complete native sign-in.'); setNativeBusy(false); setWaitingNative(false); }
@@ -54,7 +59,9 @@ export const LoginScreen: React.FC = () => {
   };
 
   const submitManualCode = async () => {
-    const code = manualCode.trim(); if (!code) return; setNativeBusy(true); setError('');
+    const code = manualCode.trim(); if (!code) return;
+    if (handledNativeCodes.current.has(code)) { setError('This one-time code has already been submitted. Start GitHub sign-in again to get a fresh code.'); return; }
+    handledNativeCodes.current.add(code); setNativeBusy(true); setError('');
     try { const { value: verifier } = await Preferences.get({ key: 'wybuild:pkceVerifier' }); if (!verifier) throw new Error('This sign-in request expired. Start sign-in again.'); await api.exchangeNativeCode(code, verifier); await Preferences.remove({ key: 'wybuild:pkceVerifier' }); await Browser.close().catch(() => {}); window.location.reload(); }
     catch (err) { setError(err instanceof Error ? err.message : 'The code could not be used.'); setNativeBusy(false); }
   };
