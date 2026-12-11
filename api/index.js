@@ -1877,8 +1877,8 @@ function defaultPackageId(hostname) {
 }
 
 const PKG_RE = /^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/;
-const NATIVE_OPTIN = ['downloads', 'biometric', 'sharetarget', 'reminders', 'googleauth', 'push', 'pulltorefresh', 'swipeback', 'shareout', 'fileaccess', 'networkstatus', 'deviceinfo', 'haptics', 'deeplinks', 'localnotifications'];
-const CAPACITOR_ONLY_FEATURES = new Set(['downloads','googleauth', 'push', 'pulltorefresh', 'swipeback', 'shareout', 'fileaccess', 'networkstatus', 'deviceinfo', 'haptics', 'deeplinks', 'localnotifications']);
+const NATIVE_OPTIN = ['downloads', 'biometric', 'sharetarget', 'reminders', 'googleauth', 'push', 'pulltorefresh', 'swipeback', 'shareout', 'fileaccess', 'networkstatus', 'deviceinfo', 'haptics', 'deeplinks', 'localnotifications', 'playbilling'];
+const CAPACITOR_ONLY_FEATURES = new Set(['downloads','googleauth', 'push', 'pulltorefresh', 'swipeback', 'shareout', 'fileaccess', 'networkstatus', 'deviceinfo', 'haptics', 'deeplinks', 'localnotifications', 'playbilling']);
 function sourceBuildInfo(pkg) {
   const scripts = pkg?.scripts || {};
   const buildScript = ['wybuild:build', 'build:capacitor-web', 'build:static', 'build'].find((name) => scripts[name]) || '';
@@ -1972,7 +1972,7 @@ const BUILD_BASE_CREDITS = 5;
 const CONFIG_FEATURE_PRICES = {
   downloads: 2, biometric: 3, sharetarget: 1, reminders: 2, googleauth: 3, push: 3,
   pulltorefresh: 2, swipeback: 2, shareout: 1, fileaccess: 2, networkstatus: 1,
-  deviceinfo: 1, haptics: 1, deeplinks: 2, localnotifications: 2,
+  deviceinfo: 1, haptics: 1, deeplinks: 2, localnotifications: 2, playbilling: 3,
   fullscreen: 2, 'fullscreen-sticky': 2, predictiveBack: 1,
   enableNotifications: 2, locationDelegation: 2,
 };
@@ -2950,6 +2950,7 @@ async function route(req, res, path, query) {
       predictive_back: 1,
       vibration: 1,
       biometric: 3,
+      playbilling: 3,
       reminders: 2,
       push: 3,
       googleauth: 3,
