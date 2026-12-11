@@ -1,10 +1,8 @@
 {
+  "$schema": "https://openapi.vercel.sh/vercel.json",
   "functions": {
     "api/index.js": {
-      "includeFiles": [
-        "workflow/**",
-        "lib/**"
-      ],
+      "includeFiles": "{workflow/**,lib/**}",
       "maxDuration": 60
     },
     "api/build-notify-webhook.js": {
