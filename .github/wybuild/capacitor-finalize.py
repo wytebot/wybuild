@@ -479,6 +479,17 @@ old_keep = proguard.read_text(encoding='utf-8') if proguard.exists() else ''
 if 'WyBuild generated rules' not in old_keep:
     proguard.write_text(old_keep.rstrip() + ('\n\n' if old_keep.strip() else '') + keep, encoding='utf-8')
     patch_log.append('Added Capacitor/JNI R8 keep rules')
+# @capacitor-firebase/authentication ships a Facebook provider handler that references the Facebook SDK, which is an
+# optional (compileOnly) dependency. When the app does not bundle that SDK, R8 fails with "Missing class com.facebook.*".
+# The handler is only reached when the app calls the Facebook sign-in, so suppressing the warning is safe.
+old_keep = proguard.read_text(encoding='utf-8') if proguard.exists() else ''
+if 'WyBuild optional SDK rules' not in old_keep:
+    optional = '''# WyBuild optional SDK rules: provider SDKs that Capacitor plugins reference but the app does not bundle.
+-dontwarn com.facebook.**
+-dontwarn com.google.android.gms.games.**
+'''
+    proguard.write_text(old_keep.rstrip() + ('\n\n' if old_keep.strip() else '') + optional, encoding='utf-8')
+    patch_log.append('Added optional provider SDK R8 dontwarn rules (Facebook)')
 minify = config.get('minifyEnabled', True) is not False
 shrink = config.get('shrinkResources', True) is not False
 build_types_match = re.search(r'buildTypes\s*\{', gradle_text)
