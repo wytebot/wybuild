@@ -13,7 +13,7 @@ import { handoffKey, consumeHandoff } from './native-handoff.mjs';
 
 const TWA_WORKFLOW_FILE = 'wybuild-twa.yml';
 const TWA_WORKFLOW_PATH = `.github/workflows/${TWA_WORKFLOW_FILE}`;
-const TWA_WORKFLOW_VERSION = 55;
+const TWA_WORKFLOW_VERSION = 57;
 const TWA_MIN_SDK = 24; // androidbrowserhelper 2.7.x declares minSdk 24; a lower value fails the manifest merge
 // every file committed to a repo for each workflow kind: [path in repo, path in ./workflow]
 const WORKFLOW_KINDS = {
@@ -37,6 +37,7 @@ const WORKFLOW_KINDS = {
       ['.github/wybuild/compat-analyzer.mjs', 'wybuild/compat-analyzer.mjs'],
       ['.github/wybuild/wybuild-smoke.mjs', 'wybuild/wybuild-smoke.mjs'],
       ['.github/wybuild/android-quality-gates.py', 'wybuild/android-quality-gates.py'],
+      ['.github/wybuild/android-smoke.sh', 'wybuild/android-smoke.sh'],
     ],
   },
 };
@@ -2101,6 +2102,11 @@ function cleanTwaConfig(c = {}) {
   out.returnScheme = String(c.returnScheme || derivedScheme).toLowerCase();
   const blockedSchemes = new Set(['http','https','javascript','data','file','content','intent','about','chrome','android','ftp','mailto','tel','sms','market','blob','capacitor']);
   if (!/^[a-z][a-z0-9+.-]{1,30}$/.test(out.returnScheme) || blockedSchemes.has(out.returnScheme)) throw new HttpError(400, 'Return scheme is invalid or reserved.', 'BAD_RETURN_SCHEME');
+  if (c.sizeBudgetMb) {
+    const mb = Number(c.sizeBudgetMb);
+    if (!Number.isInteger(mb) || mb < 1 || mb > 2000) throw new HttpError(400, 'Size budget must be a whole number of MB between 1 and 2000.', 'BAD_SIZE_BUDGET');
+    out.sizeBudgetMb = mb;
+  }
   if (c.privacyPolicyUrl) out.privacyPolicyUrl = cleanHttps(c.privacyPolicyUrl, 'Privacy policy URL');
   out.webFallbackUrl = c.webFallbackUrl ? cleanHttps(c.webFallbackUrl, 'Web fallback URL', true) : out.webUrl;
   out.compatibilityAcknowledged = c.compatibilityAcknowledged === true;

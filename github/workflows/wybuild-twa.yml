@@ -1,4 +1,5 @@
-# wybuild-twa-workflow-version: 54
+# wybuild-twa-workflow-version: 56
+# v56: Play API 36 gate, robust idempotent MainActivity plugin registration, mandatory APK signature and 16 KB ZIP alignment checks.
 # v54: Kotlin MainActivity support for WyBuild-generated Capacitor plugins; retains committed native Android projects.
 # v53: Committed android/ projects with native NDK/CMake code (DFox Oboe engine): merge capacitor.config.ts, install NDK/CMake, verify the .so is in the APK.
 # v51: prefer Vercel Production config, then matching GitHub repository secrets, then repository variables and project fallbacks.
@@ -87,7 +88,7 @@ jobs:
         # Builds must be started from the WyBuild app: it checks the plan and quota, then hands this run a
         # one-time ticket. Running the workflow by hand from the Actions tab has no ticket and stops here.
         env:
-          WB_APP_URL: "https://wybuild-black.vercel.app"
+          WB_APP_URL: "__WYBUILD_APP_URL__"
           WB_TICKET: ${{ inputs.wb_ticket }}
         run: |
           set -uo pipefail
@@ -240,6 +241,12 @@ jobs:
           distribution: temurin
           java-version: "21" # Capacitor 7 Android plugins compile with Java 21
 
+      - name: Configure Gradle dependency and build cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+          cache-cleanup: on-success
+
       - name: Detect and build a local web source (Capacitor primary engine)
         id: engine
         run: |
@@ -337,6 +344,24 @@ jobs:
             console.log('::notice::Capacitor incoming-share support will be added to the Android manifest and WyBuild share bridge.');
           }
           NODEFEATURES
+
+      - name: Run source typecheck and project tests
+        if: ${{ env.WYBUILD_ENGINE == 'capacitor' && fromJSON(inputs.twa_config).qualityGates != false }}
+        run: |
+          set -euo pipefail
+          if [ -f package.json ]; then
+            if node -e "const s=require('./package.json').scripts||{};process.exit(s.typecheck?0:s.lint?0:1)"; then
+              if node -e "const s=require('./package.json').scripts||{};process.exit(s.typecheck?0:1)"; then npm run typecheck; else npm run lint; fi
+            elif [ -f tsconfig.json ]; then
+              echo "::warning::No typecheck/lint script exists; running npx tsc --noEmit as the TypeScript quality gate."
+              npx --no-install tsc --noEmit
+            fi
+            if node -e "const s=require('./package.json').scripts||{};process.exit(s.test?0:s['test:ci']?0:s['test:static']?0:1)"; then
+              if node -e "const s=require('./package.json').scripts||{};process.exit(s.test?0:1)"; then npm test; elif node -e "const s=require('./package.json').scripts||{};process.exit(s['test:ci']?0:1)"; then npm run test:ci; else npm run test:static; fi
+            else
+              echo "::warning::No project test, test:ci or test:static script was found; add one to enable the source test gate."
+            fi
+          fi
 
       - name: Install Capacitor and native plugin toolchain
         if: ${{ env.WYBUILD_ENGINE == 'capacitor' }}
@@ -502,8 +527,17 @@ jobs:
           fs.writeFileSync('.wybuild-out/capacitor-meta.json', JSON.stringify({packageId:appId, versionName:version, versionCode, webDir}, null, 2));
           console.log(`Capacitor app: ${appId} ${version} (${versionCode}); webDir=${webDir}`);
           NODE
-          if [ -f android/capacitor.settings.gradle ]; then npx cap sync android; else if [ -d android ]; then mv android "$WB_OUT/original-android"; fi; npx cap add android; fi
-          npx cap sync android
+          if [ -d android ]; then
+            if [ ! -f android/capacitor.settings.gradle ]; then
+              echo "::error::A committed android/ directory exists but is not a recognized Capacitor Android project (missing android/capacitor.settings.gradle). WyBuild will not overwrite or move committed native code. Add the Capacitor 7 Android project files, then rebuild."
+              exit 1
+            fi
+            echo "Committed android/ detected: preserving it as the source of truth; running Capacitor sync in place."
+            npx cap sync android
+          else
+            npx cap add android
+            npx cap sync android
+          fi
           # Optional project hook: wybuild/capacitor-patch.sh runs from the repository root after sync, so a project can add
           # its own native code (custom Capacitor plugin, foreground service, manifest entries). It gets WB_ANDROID_DIR and WB_APP_ID.
           if [ -f wybuild/capacitor-patch.sh ]; then
@@ -851,6 +885,7 @@ jobs:
             [ -d "$SDK/cmake/$CMAKE_V" ] || { tail -5 "$RUNNER_TEMP/sdkmanager-cmake.log"; echo "::error::Could not install CMake $CMAKE_V, which this project's native code needs."; exit 1; }
           fi
           echo "WB_NDK_VERSION=$NDK" >> "$GITHUB_ENV"
+          echo "WB_CMAKE_VERSION=$CMAKE_V" >> "$GITHUB_ENV"
           echo "Native code project: NDK $NDK, CMake $CMAKE_V ready."
 
       - name: Finalize Capacitor native permissions and release signing
@@ -859,29 +894,96 @@ jobs:
           CI: "true"
         run: |
           set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || SDKM="$(command -v sdkmanager || true)"
+          [ -n "$SDKM" ] || { echo "::error::sdkmanager is required to install Android API 36 and current build-tools for Play release validation."; exit 1; }
+          yes | "$SDKM" --licenses --sdk_root="$SDK" >/dev/null 2>&1 || true
+          yes | "$SDKM" --sdk_root="$SDK" "platforms;android-36" "build-tools;36.0.0" > "$RUNNER_TEMP/wybuild-play-sdk.log" 2>&1 || { tail -20 "$RUNNER_TEMP/wybuild-play-sdk.log"; echo "::error::Could not install Android API 36 / build-tools 36.0.0 required for current Google Play release checks."; exit 1; }
+          [ -d "$SDK/platforms/android-36" ] && [ -x "$SDK/build-tools/36.0.0/apksigner" ] || { echo "::error::Android API 36 or build-tools 36.0.0 did not install correctly."; exit 1; }
+          echo "Android API 36 and build-tools 36.0.0 are ready for Play release validation."
           python3 .github/wybuild/capacitor-finalize.py "$GITHUB_WORKSPACE/android"
           chmod +x android/gradlew
           cd android
-          ./gradlew --no-daemon --stacktrace assembleRelease bundleRelease
+          ./gradlew --no-daemon --stacktrace tasks --all > "$RUNNER_TEMP/wybuild-gradle-tasks.txt"
+          VARIANT="$(node -e "const c=JSON.parse(process.env.TWA_CONFIG||'{}');process.stdout.write(String(c.androidVariant||''))")"
+          if [ -n "$VARIANT" ]; then
+            VARIANT_CAP="$(node -e "const s=process.argv[1];process.stdout.write(s.charAt(0).toUpperCase()+s.slice(1))" "$VARIANT")"
+            grep -qE "(^|:)assemble${VARIANT_CAP}Release([[:space:]]|$)" "$RUNNER_TEMP/wybuild-gradle-tasks.txt" || { echo "::error::Android variant '$VARIANT' was selected but assemble${VARIANT_CAP}Release is not a Gradle task. Enter the exact flavor combination shown by ./gradlew tasks --all."; exit 1; }
+            BUILD_TASK_SUFFIX="${VARIANT_CAP}Release"
+            VARIANT_PATH="${VARIANT,,}"
+          elif grep -qE '(^|:)assembleRelease([[:space:]]|$)' "$RUNNER_TEMP/wybuild-gradle-tasks.txt"; then
+            BUILD_TASK_SUFFIX="Release"; VARIANT_PATH=""
+          else
+            FLAVOR_TASKS="$(grep -oE 'assemble[A-Z][A-Za-z0-9]*Release' "$RUNNER_TEMP/wybuild-gradle-tasks.txt" | sort -u || true)"
+            FLAVOR_COUNT="$(printf '%s\n' "$FLAVOR_TASKS" | sed '/^$/d' | wc -l | tr -d ' ')"
+            if [ "$FLAVOR_COUNT" = 1 ]; then
+              BUILD_TASK_SUFFIX="$(printf '%s' "$FLAVOR_TASKS" | sed 's/^assemble//')"
+              VARIANT_PATH="$(printf '%s' "$BUILD_TASK_SUFFIX" | sed 's/Release$//' | tr '[:upper:]' '[:lower:]')"
+              echo "::notice::One Android product flavor was detected; automatically selecting $BUILD_TASK_SUFFIX."
+            else
+              echo "::error::This Android project has product flavors but no unflavored release task and multiple release variants. Set Android product flavor / variant in WyBuild settings (exact flavor combination) and rebuild."; exit 1
+            fi
+          fi
+          QUALITY_GATES="$(node -e "const c=JSON.parse(process.env.TWA_CONFIG||'{}');process.stdout.write(c.qualityGates===false?'false':'true')")"
+          if [ "$QUALITY_GATES" = true ]; then
+            if grep -qE "(^|:)lint${BUILD_TASK_SUFFIX}([[:space:]]|$)" "$RUNNER_TEMP/wybuild-gradle-tasks.txt"; then
+              ./gradlew --no-daemon --stacktrace "lint${BUILD_TASK_SUFFIX}" || { echo "::error::Android release lint failed. Open the matching app/build/reports/lint-results-*.html report and fix the reported errors."; exit 1; }
+            else echo "::warning::lint${BUILD_TASK_SUFFIX} task unavailable; add Android Gradle Plugin lint support to enable Android Lint."; fi
+            if grep -qE "(^|:)test${BUILD_TASK_SUFFIX}UnitTest([[:space:]]|$)" "$RUNNER_TEMP/wybuild-gradle-tasks.txt"; then ./gradlew --no-daemon --stacktrace "test${BUILD_TASK_SUFFIX}UnitTest"; else echo "::warning::No ${BUILD_TASK_SUFFIX} unit-test Gradle task found; Gradle unit tests were not run."; fi
+          fi
+          ./gradlew --no-daemon --stacktrace "assemble${BUILD_TASK_SUFFIX}" "bundle${BUILD_TASK_SUFFIX}"
+          DEBUG_VARIANT="$(node -e "const c=JSON.parse(process.env.TWA_CONFIG||'{}');process.stdout.write(c.debugVariant===true?'true':'false')")"
+          if [ "$DEBUG_VARIANT" = true ]; then
+            DEBUG_TASK_SUFFIX="${BUILD_TASK_SUFFIX%Release}Debug"
+            ./gradlew --no-daemon --stacktrace "assemble${DEBUG_TASK_SUFFIX}"
+          fi
           DIST="$WB_OUT/dist"; mkdir -p "$DIST"
           META="$GITHUB_WORKSPACE/.wybuild-out/capacitor-meta.json"
           NAME="$(node -p "const m=require('../.wybuild-out/capacitor-meta.json');m.packageId+'_'+m.versionName+'_'+m.versionCode")"
-          APK="app/build/outputs/apk/release/app-release.apk"
-          AAB="app/build/outputs/bundle/release/app-release.aab"
+          if [ -n "$VARIANT_PATH" ]; then
+            APK="$(find "app/build/outputs/apk/$VARIANT_PATH" -path '*/release/*.apk' -type f | head -1)"
+            AAB="$(find app/build/outputs/bundle -path "*${VARIANT_PATH}Release*" -name '*.aab' -type f | head -1)"
+          else
+            APK="app/build/outputs/apk/release/app-release.apk"
+            AAB="app/build/outputs/bundle/release/app-release.aab"
+          fi
           NEED_APK=false; NEED_AAB=false
           case "$OUTPUT" in apk|both) NEED_APK=true ;; esac
           case "$OUTPUT" in aab|both) NEED_AAB=true ;; esac
           if [ "$NEED_APK" = true ]; then test -f "$APK" || { echo "::error::Capacitor Gradle did not produce a release APK."; exit 1; }; cp "$APK" "$DIST/$NAME.apk"; fi
           if [ "$NEED_AAB" = true ]; then test -f "$AAB" || { echo "::error::Capacitor Gradle did not produce a release AAB."; exit 1; }; cp "$AAB" "$DIST/$NAME.aab"; fi
           BT="$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -1 || true)"
-          if [ -n "$BT" ] && [ -f "$DIST/$NAME.apk" ]; then "$BT/apksigner" verify --verbose "$DIST/$NAME.apk"; fi
+          if [ "$NEED_APK" = true ]; then
+            [ -n "$BT" ] && [ -x "$BT/apksigner" ] || { echo "::error::Android build-tools apksigner is required; refusing to publish an unverified APK."; exit 1; }
+            SIGNATURE_REPORT="$("$BT/apksigner" verify --verbose "$APK" 2>&1)" || { echo "$SIGNATURE_REPORT"; echo "::error::APK signature verification failed. Recheck the release keystore and signing configuration."; exit 1; }
+            printf '%s\n' "$SIGNATURE_REPORT"
+            echo "$SIGNATURE_REPORT" | grep -q 'Verified using v2 scheme' || { echo "::error::APK is not verified with signature scheme v2. Rebuild with v2 signing enabled."; exit 1; }
+            echo "$SIGNATURE_REPORT" | grep -q 'Verified using v3 scheme' || { echo "::error::APK is not verified with signature scheme v3. Rebuild with v3 signing enabled."; exit 1; }
+          fi
           if [ -f "$DIST/$NAME.aab" ]; then jarsigner -verify -verbose -certs "$DIST/$NAME.aab" >/dev/null; fi
-          if [ -f "$DIST/$NAME.apk" ]; then
+          if [ "$DEBUG_VARIANT" = true ]; then
+            DEBUG_APK="$(find app/build/outputs/apk -path '*/debug/*.apk' -type f | head -1)"
+            test -n "$DEBUG_APK" || { echo "::error::Debug variant was selected but Gradle did not produce a debug APK."; exit 1; }
+            cp "$DEBUG_APK" "$DIST/$NAME-debug.apk"
+          fi
+          if [ -f "$APK" ]; then
             [ -n "$BT" ] && [ -x "$BT/aapt" ] || { echo "::error::Android build-tools aapt is required to inspect the APK target SDK and native libraries."; exit 1; }
-            TARGET_SDK="$("$BT/aapt" dump badging "$DIST/$NAME.apk" | sed -n "s/.*targetSdkVersion:'\([0-9][0-9]*\)'.*/\1/p" | head -1)"
+            APK_TO_INSPECT="$GITHUB_WORKSPACE/android/$APK"
+            TARGET_SDK="$("$BT/aapt" dump badging "$APK_TO_INSPECT" | sed -n "s/.*targetSdkVersion:'\([0-9][0-9]*\)'.*/\1/p" | head -1)"
             [ -n "$TARGET_SDK" ] || { echo "::error::Could not determine targetSdkVersion from the built APK; native page-size compliance cannot be verified."; exit 1; }
+            # As of 31 August 2026, new Play apps and updates must target Android 16 / API 36.
+            if [ "$TARGET_SDK" -lt 36 ]; then
+              echo "::error::PLAY_TARGET_API_TOO_LOW: this APK targets API $TARGET_SDK. Google Play requires API 36+ for new apps and updates from 31 August 2026. Upgrade the committed Android project's targetSdk/compileSdk to 36 or later and rebuild."; exit 1
+            fi
+            ZIPALIGN="$BT/zipalign"
+            [ -x "$ZIPALIGN" ] || { echo "::error::Android build-tools zipalign is required for release APK verification."; exit 1; }
+            "$ZIPALIGN" -c -P 16 -v 4 "$APK_TO_INSPECT" || { echo "::error::APK ZIP entries are not 16 KB aligned. Rebuild with current Android Gradle Plugin/build-tools and 16 KB native packaging support."; exit 1; }
             ALLOW_16K_OVERRIDE="$(node -e "const c=JSON.parse(process.env.TWA_CONFIG||'{}');process.stdout.write(c.allow16kPageSizeOverride===true?'true':'false')")"
-            python3 - "$DIST/$NAME.apk" "$TARGET_SDK" "$ALLOW_16K_OVERRIDE" <<'PYAPK'
+            "$BT/aapt" dump permissions "$APK_TO_INSPECT" > "$WB_OUT/apk-permissions.txt"
+            "$BT/aapt" dump badging "$APK_TO_INSPECT" > "$WB_OUT/apk-badging.txt"
+            "$BT/aapt" dump xmltree "$APK_TO_INSPECT" AndroidManifest.xml > "$WB_OUT/apk-manifest-tree.txt"
+            python3 - "$APK_TO_INSPECT" "$TARGET_SDK" "$ALLOW_16K_OVERRIDE" <<'PYAPK'
           import sys, json, zipfile
           z = zipfile.ZipFile(sys.argv[1]); names = set(z.namelist())
           for need in ('assets/public/index.html', 'assets/capacitor.config.json', 'assets/public/wybuild-native-bridge.js'):
@@ -984,6 +1086,7 @@ jobs:
               print('::warning::16 KB page-size enforcement was explicitly overridden; Play may reject this artifact.')
           print('APK verified: bundled UI, early Android startup diagnostics, native bridge present, and no server.url.')
           PYAPK
+            python3 "$GITHUB_WORKSPACE/.github/wybuild/android-quality-gates.py" "$APK_TO_INSPECT" "$TARGET_SDK" "$ALLOW_16K_OVERRIDE"
           fi
           cp "$META" "$DIST/capacitor-config.json"
           cat > "$DIST/android-startup-diagnostics.txt" <<'EOF'
@@ -1012,9 +1115,48 @@ jobs:
           - Version: $(node -p 'require("../.wybuild-out/capacitor-meta.json").versionName')
           - Version code: $(node -p 'require("../.wybuild-out/capacitor-meta.json").versionCode')
           - $SIGN_LINE
+          - Android variant: ${BUILD_TASK_SUFFIX}
           - Native bridge: camera, location, notifications, push, Firebase Google/Apple auth, biometrics, filesystem, sharing, clipboard, haptics, device/network, orientation, status bar, keyboard and dialogs are bundled.
+          - Android quality report: android-quality-report.json (all packaged ELF libraries inspected; 16 KB status is enforced for target SDK 35+ unless explicitly overridden).
+          - Applied Android patches: $(tr '\n' '; ' < "$WB_OUT/applied-patches.txt" 2>/dev/null || echo 'none recorded')
           - Setup-dependent: Google/Firebase login and remote push require a matching google-services.json, Firebase providers, SHA fingerprints and server-side auth configuration.
           EOF
+          python3 - <<'PYREPORT'
+          import json, os, re
+          from pathlib import Path
+          root = Path(os.environ['GITHUB_WORKSPACE']); out = root/'.wybuild-out'; dist = out/'dist'
+          cfg = json.loads(os.environ.get('TWA_CONFIG','{}') or '{}')
+          report = json.loads((out/'android-quality-report.json').read_text()) if (out/'android-quality-report.json').exists() else {}
+          project = report.get('project', {})
+          pkg = json.loads((root/'package.json').read_text()) if (root/'package.json').exists() else {}
+          deps = {**pkg.get('dependencies',{}), **pkg.get('devDependencies',{})}
+          sdk_hints = [name for name in deps if re.search(r'firebase|analytics|crashlytics|geolocation|camera|location|payment|stripe|paystack|flutterwave', name, re.I)]
+          native = report.get('nativeLibraries', [])
+          aligned = all(int(x.get('minLoadAlignment',0)) >= 16384 for x in native) if native else True
+          native_lines = [f"{x.get('path')} ({x.get('minLoadAlignment')} byte PT_LOAD)" for x in native]
+          artifact_lines = [f"{p.name}: {p.stat().st_size} bytes" for p in sorted(dist.iterdir()) if p.is_file()]
+          mapping_files = list((root/'android/app/build/outputs/mapping').rglob('mapping.txt')) if (root/'android/app/build/outputs/mapping').exists() else []
+          symbol_files = list((root/'android/app/build/outputs/native-debug-symbols').rglob('*.zip')) if (root/'android/app/build/outputs/native-debug-symbols').exists() else []
+          permissions = report.get('packagedPermissions', [])
+          form_perms = [p for p in permissions if any(k in p for k in ('BACKGROUND_LOCATION','RECORD_AUDIO','READ_CONTACTS','READ_CALENDAR','SCHEDULE_EXACT_ALARM','MANAGE_EXTERNAL_STORAGE'))]
+          lines = ['','## Store readiness evidence (Capacitor)','',
+            f"- AGP: {project.get('agpVersion') or 'unknown'}; Gradle wrapper: {project.get('gradleWrapper') or 'unknown'}; Kotlin: {project.get('kotlinVersion') or 'unknown'}",
+            f"- JDK: 21 (workflow toolchain); NDK: {os.environ.get('WB_NDK_VERSION') or 'not required/detected'}; CMake: {os.environ.get('WB_CMAKE_VERSION') or 'not required/detected'}",
+            f"- Privacy policy URL: {cfg.get('privacyPolicyUrl') or 'NOT SUPPLIED — add an HTTPS policy URL before Play submission'}",
+            f"- 16 KB native page alignment: {'PASS' if aligned else 'FAIL'} ({len(native)} packaged .so files inspected)",
+            f"- Permissions declared in APK: {', '.join(permissions) if permissions else 'none reported'}",
+            f"- Permissions likely to need Play Console declaration/review: {', '.join(form_perms) if form_perms else 'none identified by the deterministic name scan'}",
+            f"- SDK/data-safety review hints: {', '.join(sorted(sdk_hints)) if sdk_hints else 'no matching SDK names detected; inspect the complete dependency tree manually'}",
+            f"- Native libraries: {', '.join(native_lines) if native_lines else 'none packaged'}",
+            f"- R8 mapping: {', '.join(str(x.relative_to(root)) for x in mapping_files) if mapping_files else 'not emitted (minification may be disabled)'}",
+            f"- Native debug symbols: {', '.join(str(x.relative_to(root)) for x in symbol_files) if symbol_files else 'not emitted or project has no native code'}",
+            f"- Artifact sizes: {', '.join(artifact_lines) if artifact_lines else 'no artifacts found'}",
+            '- Content rating: complete the Play Console questionnaire based on actual app content; this build cannot infer the rating.',
+          ]
+          payment = [n for n in deps if re.search(r'flutterwave|paystack|stripe|paypal|razorpay', n, re.I)]
+          if payment: lines.append('- Billing policy warning: non-Play payment SDK(s) detected (' + ', '.join(payment) + '). For digital goods in Play-distributed apps, verify current Play Billing rules before release.')
+          (dist/'store-readiness.md').write_text((dist/'store-readiness.md').read_text() + '\n' + '\n'.join(lines) + '\n')
+          PYREPORT
           echo "## WyBuild Capacitor build" >> "$GITHUB_STEP_SUMMARY"
           cat "$DIST/store-readiness.md" >> "$GITHUB_STEP_SUMMARY"
 
@@ -1112,6 +1254,46 @@ jobs:
             echo; echo "### Digital Asset Links"; echo "Publish \`assetlinks.json\` at \`https://$WYBUILD_SOURCE_HOST/.well-known/assetlinks.json\` (no redirect):"; echo '```json'; cat "$DIST/assetlinks.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $RC
 
+      - name: Android API 34 emulator smoke test
+        if: ${{ env.WYBUILD_ENGINE == 'capacitor' && fromJSON(inputs.twa_config).emulatorSmokeTest != false }}
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          profile: pixel_2
+          disable-animations: true
+          script: |
+            set -euo pipefail
+            APK="$(find android/app/build/outputs/apk -path '*/release/*.apk' -type f | head -1)"
+            test -n "$APK" || { echo "::error::Emulator smoke test cannot find the release APK produced for inspection. Check the Gradle assembleRelease output."; exit 1; }
+            PACKAGE="$(node -p 'require("./.wybuild-out/capacitor-meta.json").packageId')"
+            mkdir -p .wybuild-out/smoke
+            adb install -r "$APK"
+            adb shell monkey -p "$PACKAGE" 1
+            sleep 20
+            adb logcat -d -t 5000 > .wybuild-out/smoke/logcat.txt
+            if grep -E 'FATAL EXCEPTION|UnsatisfiedLinkError|Plugin not found' .wybuild-out/smoke/logcat.txt; then echo "::error::Android emulator smoke test found a fatal startup/native-plugin error. Inspect smoke-logcat.txt."; exit 1; fi
+            PID="$(adb shell pidof "$PACKAGE" | tr -d '\r' || true)"
+            test -n "$PID" || { echo "::error::Android app process exited during the 20-second emulator smoke test."; exit 1; }
+            if [ -s .wybuild-out/native-libs.txt ]; then
+              adb shell cat "/proc/$PID/maps" > .wybuild-out/smoke/native-maps.txt || { echo "::error::Could not inspect the app process native mappings. Add a native-engine startup marker/status endpoint and expose it to the emulator smoke test."; exit 1; }
+              while IFS= read -r LIB; do
+                [ -n "$LIB" ] || continue
+                grep -q "lib$LIB.so" .wybuild-out/smoke/native-maps.txt || { echo "::error::Native plugin library lib$LIB.so is packaged but was not loaded by the running app. Check plugin registration and native engine startup."; exit 1; }
+              done < .wybuild-out/native-libs.txt
+            fi
+            adb shell screencap -p /sdcard/wybuild-smoke.png
+            adb pull /sdcard/wybuild-smoke.png .wybuild-out/smoke/screenshot.png
+            echo "Emulator smoke test passed: process $PID remained alive for 20 seconds."
+      - name: Upload emulator smoke evidence
+        if: ${{ always() && env.WYBUILD_ENGINE == 'capacitor' }}
+        uses: actions/upload-artifact@v5
+        with:
+          name: wb-android-smoke-${{ github.run_id }}
+          path: .wybuild-out/smoke/
+          if-no-files-found: ignore
+          retention-days: 14
+
       - name: Check the live site trusts this app (only the Trusted Web Activity shell needs this to hide the address bar)
         if: ${{ env.WYBUILD_ENGINE != 'capacitor' && env.WYBUILD_SHELL == 'twa' && env.SIGN_MODE != 'remote' }}
         continue-on-error: true
@@ -1154,6 +1336,17 @@ jobs:
           open(out + "/dist/fullscreen-check.md", "w").write(report)
           PY
 
+      - name: Collect Android diagnostics and symbols
+        if: ${{ always() && env.WYBUILD_ENGINE == 'capacitor' }}
+        run: |
+          set +e
+          DIST="$GITHUB_WORKSPACE/.wybuild-out/dist"
+          mkdir -p "$DIST"
+          find android/app/build/outputs/mapping -name mapping.txt -type f -exec cp {} "$DIST/mapping.txt" \; 2>/dev/null || true
+          find android/app/build/outputs/native-debug-symbols -type f -name '*.zip' -exec cp {} "$DIST/" \; 2>/dev/null || true
+          find android/app/build/reports/lint-results-release.html -type f -exec cp {} "$DIST/lint-results-release.html" \; 2>/dev/null || true
+          find android/app/build/outputs -type f -name '*.so' -print0 2>/dev/null | tar --null -czf "$DIST/native-debug-libs.tar.gz" --files-from - 2>/dev/null || true
+
       - name: Upload artifacts
         if: ${{ always() && env.SIGN_MODE != 'remote' }}
         uses: actions/upload-artifact@v5
@@ -1178,7 +1371,7 @@ jobs:
       - name: Sign with WyBuild (the release key stays outside this repository)
         if: ${{ success() && env.SIGN_MODE == 'remote' }}
         env:
-          WB_APP_URL: "https://wybuild-black.vercel.app"
+          WB_APP_URL: "__WYBUILD_APP_URL__"
           WB_TICKET: ${{ inputs.wb_ticket }}
           WB_RUN_TOKEN: ${{ github.token }}
         run: |
