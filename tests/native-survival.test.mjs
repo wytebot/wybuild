@@ -161,3 +161,13 @@ test('welcome flow and actionable build evidence are wired', async () => {
   assert.match(api, /evidenceLineNumber/);
   assert.match(api, /vite_missing_script/);
 });
+
+
+test('native login deduplicates the same one-time callback delivered by Capacitor launch and appUrlOpen', async () => {
+  const fs = await import('node:fs');
+  const source = fs.readFileSync(new URL('../src/components/LoginScreen.tsx', import.meta.url), 'utf8');
+  assert.match(source, /handledNativeCodes = useRef<Set<string>>\(new Set\(\)\)/);
+  assert.match(source, /if \(handledNativeCodes\.current\.has\(code\)\) return/);
+  assert.match(source, /handledNativeCodes\.current\.add\(code\)/);
+  assert.match(source, /This one-time code has already been submitted/);
+});
