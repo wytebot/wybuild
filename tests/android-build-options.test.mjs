@@ -29,8 +29,8 @@ test('workflow registry installs the Android quality helper and v55 templates ar
   const api = read('../api/index.js');
   const template = read('../workflow/wybuild-twa.yml');
   const installed = read('../.github/workflows/wybuild-twa.yml');
-  assert.match(api, /TWA_WORKFLOW_VERSION = 55/);
+  assert.match(api, /TWA_WORKFLOW_VERSION = 57/);
   assert.match(api, /android-quality-gates\.py/);
-  assert.match(template, /wybuild-twa-workflow-version: 55/);
+  assert.match(template, /wybuild-twa-workflow-version: 57/);
   assert.equal(template.replaceAll('__WYBUILD_APP_URL__', 'https://wybuild-black.vercel.app'), installed);
 });

@@ -55,9 +55,9 @@ test('workflow templates and server version marker are aligned at v55', async ()
   const api = fs.readFileSync(new URL('../api/index.js', import.meta.url), 'utf8');
   const live = fs.readFileSync(new URL('../.github/workflows/wybuild-twa.yml', import.meta.url), 'utf8');
   const template = fs.readFileSync(new URL('../workflow/wybuild-twa.yml', import.meta.url), 'utf8');
-  assert.match(api, /const TWA_WORKFLOW_VERSION = 55;/);
-  assert.match(live, /wybuild-twa-workflow-version: 55/);
-  assert.match(template, /wybuild-twa-workflow-version: 55/);
+  assert.match(api, /const TWA_WORKFLOW_VERSION = 57;/);
+  assert.match(live, /wybuild-twa-workflow-version: 57/);
+  assert.match(template, /wybuild-twa-workflow-version: 57/);
   assert.equal(live.replaceAll('https://wybuild-black.vercel.app', '__WYBUILD_APP_URL__'), template);
 });
 
