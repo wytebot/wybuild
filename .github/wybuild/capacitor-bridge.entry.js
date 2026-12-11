@@ -72,7 +72,7 @@ try {
       if (token) { const headers = new Headers(init.headers || (input instanceof Request ? input.headers : undefined)); headers.set('Authorization', `Bearer ${token}`); nextInit = { ...init, headers }; }
     }
     try { return await originalFetch(requestInput, nextInit); }
-    catch (e) { if (isApi && window.Capacitor?.isNativePlatform?.()) showBackendUnavailable(); throw e; }
+    catch (e) { /* The app handles its own network errors; never cover it with a full-screen blocking panel. */ throw e; }
   };
   const xhrOpen = XMLHttpRequest.prototype.open; const xhrSend = XMLHttpRequest.prototype.send; const xhrHeader = XMLHttpRequest.prototype.setRequestHeader;
   XMLHttpRequest.prototype.open = function(method, url, ...rest) { const rewritten = rewriteNativeApi(String(url)); this.__wyNativeApi = rewritten !== url; return xhrOpen.call(this, method, rewritten, ...rest); };
