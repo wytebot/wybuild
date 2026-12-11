@@ -7,3 +7,18 @@ Provider setup is not inferred as successful from a selected toggle. Firebase re
 ## v57
 
 `WyBuildNative.media.pick()` opens the system photo picker without media permissions. Play Billing works only through the Trusted Web Activity shell; the Capacitor and standalone shells have no billing code.
+
+## Google Play Billing (native feature `playbilling`)
+Capacitor source builds only (the Trusted Web Activity shell has its own `playBilling` Digital Goods option). Tick **Google Play Billing** under native features; the build then installs `@capgo/native-purchases` and declares `com.android.vending.BILLING`. Builds without it do not include the plugin or the permission.
+
+```js
+const N = window.WyBuildNative;
+await N.playBilling.isSupported();
+const { products } = await N.playBilling.products(['coins_100'], 'inapp');   // or 'subs'
+const tx = await N.playBilling.purchase('coins_100', { type: 'inapp' });      // subs: { type: 'subs', planId: 'monthly' }
+await N.playBilling.restore();
+```
+
+- A client-side purchase result is a claim, not proof. Send the purchase token to your server and verify it with the Google Play Developer API before unlocking anything, and acknowledge/consume it there.
+- Products must exist in Play Console and the app must be installed from a Play testing or production track (internal testing works) for purchases to complete.
+- Use Play Billing for digital goods sold inside the app, as Play policy requires.
