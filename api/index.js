@@ -10,6 +10,7 @@ import blake from 'blakejs';
 import JSZip from 'jszip';
 import { analyzeCompatibility } from '../workflow/wybuild/compat-analyzer.mjs';
 import { handoffKey, consumeHandoff } from './native-handoff.mjs';
+import { claimOAuthCallback } from './oauth-callback.mjs';
 
 const TWA_WORKFLOW_FILE = 'wybuild-twa.yml';
 const TWA_WORKFLOW_PATH = `.github/workflows/${TWA_WORKFLOW_FILE}`;
@@ -2414,6 +2415,22 @@ async function route(req, res, path, query) {
   if (path === 'auth/callback') {
     const oauth = readOAuthState(query.state);
     if (!query.code || !oauth) throw new HttpError(400, 'Invalid or expired OAuth state. Please start GitHub sign-in again.');
+
+    // GitHub authorization codes are single-use. A browser refresh, duplicate
+    // callback request, or mobile link delivery can otherwise make the second
+    // invocation exchange the same code and surface GitHub's misleading
+    // "incorrect or expired" error. Claim it atomically before contacting GitHub.
+    const callbackClaimed = await claimOAuthCallback({ kv, code: query.code });
+    if (!callbackClaimed) {
+      if (oauth.native === true) {
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.end('<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign-in already processing</title><main style="font:16px system-ui;max-width:34rem;margin:12vh auto;padding:24px"><h1>Sign-in already processing</h1><p>This GitHub callback has already been received. Return to WyBuild. If the app did not sign in, close this page and start a fresh GitHub sign-in.</p></main>');
+        return;
+      }
+      return redirect(res, '/');
+    }
 
     // Exchange the code and set the session cookie right here. The browser is
     // then sent to a relative '/', so it stays on the exact host that received
