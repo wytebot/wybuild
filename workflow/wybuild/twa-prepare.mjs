@@ -74,7 +74,9 @@ const trusted = new Set((Array.isArray(raw.additionalTrustedOrigins) ? raw.addit
 for (const r of linkRules) if (r.kind === 'host' && r.mode === 'internal' && !r.wildcard && r.host.replace(/^www\./, '') !== host) trusted.add(`https://${r.host}`);
 const features = {};
 if (raw.locationDelegation) features.locationDelegation = { enabled: true };
-if (raw.playBilling) features.playBilling = { enabled: true };
+// Play Billing exists only in the Trusted Web Activity shell; the standalone shell has no billing code.
+if (raw.playBilling && raw.shell === 'twa') features.playBilling = { enabled: true };
+else if (raw.playBilling) console.log('::warning::Play Billing was ignored: it needs the Trusted Web Activity shell.');
 const perms = Array.isArray(raw.androidPermissions) ? raw.androidPermissions : [];
 // Google Play rejects any upload whose versionCode is not higher than every code it has seen for this package
 // (including ones from earlier tools or deleted drafts). So the code is the HIGHEST of:
