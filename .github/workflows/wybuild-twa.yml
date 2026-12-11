@@ -803,7 +803,10 @@ jobs:
           # Play baseline for store-ready builds: compileSdk/targetSdk 36 with a compatible AGP and wrapper.
           if [ "$STORE_READY" = "true" ]; then
             CLT="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"; [ -x "$CLT" ] || CLT="$ANDROID_HOME/bin/sdkmanager"
-            yes | "$CLT" --sdk_root="$ANDROID_HOME" "platforms;android-36" "build-tools;36.0.0" > "$RUNNER_TEMP/wb-sdk36.log" 2>&1 || { tail -20 "$RUNNER_TEMP/wb-sdk36.log"; echo "::error::Could not install Android API 36."; exit 1; }
+            if [ ! -d "$ANDROID_HOME/platforms/android-36" ] || [ ! -x "$ANDROID_HOME/build-tools/36.0.0/apksigner" ]; then
+              yes | "$CLT" --sdk_root="$ANDROID_HOME" "platforms;android-36" "build-tools;36.0.0" > "$RUNNER_TEMP/wb-sdk36.log" 2>&1 || true
+            fi
+            [ -d "$ANDROID_HOME/platforms/android-36" ] && [ -x "$ANDROID_HOME/build-tools/36.0.0/apksigner" ] || { tail -20 "$RUNNER_TEMP/wb-sdk36.log" 2>/dev/null || true; echo "::error::Could not install Android API 36."; exit 1; }
             python3 .github/wybuild/capacitor-finalize.py --align-sdk "$P"
           fi
           # 3) Optional hook for anything else: runs inside the generated project
@@ -936,8 +939,12 @@ jobs:
           [ -x "$SDKM" ] || SDKM="$(command -v sdkmanager || true)"
           [ -n "$SDKM" ] || { echo "::error::sdkmanager is required to install Android API 36 and current build-tools for Play release validation."; exit 1; }
           yes | "$SDKM" --licenses --sdk_root="$SDK" >/dev/null 2>&1 || true
-          yes | "$SDKM" --sdk_root="$SDK" "platforms;android-36" "build-tools;36.0.0" > "$RUNNER_TEMP/wybuild-play-sdk.log" 2>&1 || { tail -20 "$RUNNER_TEMP/wybuild-play-sdk.log"; echo "::error::Could not install Android API 36 / build-tools 36.0.0 required for current Google Play release checks."; exit 1; }
-          [ -d "$SDK/platforms/android-36" ] && [ -x "$SDK/build-tools/36.0.0/apksigner" ] || { echo "::error::Android API 36 or build-tools 36.0.0 did not install correctly."; exit 1; }
+          # `yes | sdkmanager` exits non-zero under pipefail (SIGPIPE) even when the install succeeded or the packages are already
+          # on the runner image, so do not trust the pipeline status: verify the installed files instead.
+          if [ ! -d "$SDK/platforms/android-36" ] || [ ! -x "$SDK/build-tools/36.0.0/apksigner" ]; then
+            yes | "$SDKM" --sdk_root="$SDK" "platforms;android-36" "build-tools;36.0.0" > "$RUNNER_TEMP/wybuild-play-sdk.log" 2>&1 || true
+          fi
+          [ -d "$SDK/platforms/android-36" ] && [ -x "$SDK/build-tools/36.0.0/apksigner" ] || { tail -20 "$RUNNER_TEMP/wybuild-play-sdk.log" 2>/dev/null || true; ls "$SDK/platforms" "$SDK/build-tools" 2>/dev/null || true; echo "::error::Android API 36 / build-tools 36.0.0 required for current Google Play release checks did not install correctly."; exit 1; }
           echo "Android API 36 and build-tools 36.0.0 are ready for Play release validation."
           python3 .github/wybuild/capacitor-finalize.py "$GITHUB_WORKSPACE/android"
           chmod +x android/gradlew
