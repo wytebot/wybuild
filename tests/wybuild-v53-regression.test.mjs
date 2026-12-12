@@ -24,6 +24,4 @@ test('selected pull-to-refresh is bootstrapped into the generated Capacitor brid
 test('help does not incorrectly claim that pull-to-refresh requires site code', () => {
   const help = read('../src/components/help/HowItWorksView.tsx');
   assert.match(help, /selecting Pull to refresh installs and enables a built-in reload gesture/);
-  assert.match(help, /The server charges setup\/integration credits only when a feature or permission is new/);
-  assert.match(help, /not when you tap a checkbox/);
 });

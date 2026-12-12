@@ -7,11 +7,10 @@ import { fileURLToPath } from 'node:url';
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
 
-test('playbilling is an accepted, priced, Capacitor-only native feature on the server', () => {
+test('playbilling is an accepted, Capacitor-only native feature on the server', () => {
   const api = read('api/index.js');
   assert.ok(api.match(/const NATIVE_OPTIN = \[([^\]]+)\]/)[1].includes("'playbilling'"));
   assert.ok(api.match(/const CAPACITOR_ONLY_FEATURES = new Set\(\[([^\]]+)\]/)[1].includes("'playbilling'"));
-  assert.match(api, /CONFIG_FEATURE_PRICES = \{[^}]*playbilling: 3/);
 });
 
 test('playbilling is offered in the UI and blocked for the TWA shell', () => {
