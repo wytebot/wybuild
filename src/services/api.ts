@@ -48,7 +48,7 @@ async function requestNow<T>(path: string, init: RequestInit = {}): Promise<T> {
       // the response was not our JSON error: a platform page (Vercel 404/500/timeout) rather than the app
       const platform = res.status === 404 ? 'The API route does not exist on this deployment (the serverless function was not deployed or vercel.json rewrites are missing).'
         : (res.status === 504 || res.status === 408) && path.split('?')[0] === 'twa-build'
-          ? 'WyBuild took too long to confirm the build request. Open Builds and refresh before retrying: GitHub may already have accepted the run. If no run appears after a minute, retry. If credits were reserved, refresh your balance; dispatch/setup failures are refunded automatically when the server can complete cleanup.'
+          ? 'WyBuild took too long to confirm the build request. Open Builds and refresh before retrying: GitHub may already have accepted the run. If no run appears after a minute, retry.'
         : res.status === 504 || res.status === 408 ? 'The server function timed out. Retry shortly; if this action may have completed, check its status before submitting it again.'
         : res.status >= 500 ? 'The server function crashed before it could respond; check the Vercel function logs.' : '';
       throw new ApiError(`${where} returned HTTP ${res.status} ${res.statusText} with a non-JSON body.`, res.status, 'NON_JSON_RESPONSE', platform || undefined);
@@ -104,6 +104,8 @@ export interface RepoInspection {
 }
 
 export interface UsageInfo {
+  freeBuildsUsed?: number;
+  freeBuildLimit?: number;
   monthlyBuildsUsed: number;
   monthlyLimit: number;
   concurrentLimit: number;
@@ -131,11 +133,9 @@ export interface ReleaseResult { ok: true; url: string; draft: boolean; tag: str
 
 export const api = {
   me: () => request<{ user: AuthUser; subscription: SubscriptionInfo | null; usage: UsageInfo; lifetimeFree?: boolean; pricing?: Record<BillingCycle, number>; pricingNgn?: Record<BillingCycle, number>; defaultKeystore?: boolean; defaultKeystoreProblem?: string }>('me'),
-  creditsBalance: () => request<{ wallet: { balance: number; updatedAt?: string | null }; packs: Record<string, { credits: number; amount: number; currency: string; ngn: number }>; currency: string; engine: string; freeForever?: boolean }>('credits/balance'),
-  chargeAction: (action: string, operationId: string) => post<{ ok: true; charged: number; balance: number; freeForever?: boolean }>('credits/action', { action, operationId }),
-  automationDiagnose: (body: { repo: string; runId: string | number }) => post<{ diagnosis: { title: string; category: string; summary: string; rootCause: string; suggestions: string[]; canAutoFix: boolean; filesToInspect?: string[]; manualSteps?: string[] }; engine: string; creditsCharged: number; creditsRemaining: number; usage?: { inputTokens: number; outputTokens: number } }>('automation/diagnose', body),
-  automationFix: (body: { repo: string; runId: string | number; branch: string }) => post<{ applied: boolean; summary: string; fixes: { path: string; reason: string; commit: string }[]; settingsChanges: { key: string; value: string; where: string }[]; manualSteps: string[]; creditsCharged: number; creditsRemaining: number; engine: string }>('automation/fix', body),
-  automationIntegrateApi: (body: { repo: string; branch: string; integrationId: string; goal?: string; shell?: 'twa' | 'standalone' }) => post<{ applied: boolean; upToDate?: boolean; integration: string; summary: string; fixes: { path: string; reason: string; commit: string }[]; manualSteps: string[]; requiresSecrets: boolean; detectedCapabilities?: string[]; verificationChecks?: string[]; status?: string; actualCostUsd?: number; engine: string; creditsCharged: number; creditsRemaining: number; usage?: { inputTokens: number; outputTokens: number }; buildVerified?: boolean; verificationMessage?: string }>('automation/integrate-api', body),
+  automationDiagnose: (body: { repo: string; runId: string | number }) => post<{ diagnosis: { title: string; category: string; summary: string; rootCause: string; suggestions: string[]; canAutoFix: boolean; filesToInspect?: string[]; manualSteps?: string[] }; engine: string; usage?: { inputTokens: number; outputTokens: number } }>('automation/diagnose', body),
+  automationFix: (body: { repo: string; runId: string | number; branch: string }) => post<{ applied: boolean; summary: string; fixes: { path: string; reason: string; commit: string }[]; settingsChanges: { key: string; value: string; where: string }[]; manualSteps: string[]; engine: string }>('automation/fix', body),
+  automationIntegrateApi: (body: { repo: string; branch: string; integrationId: string; goal?: string; shell?: 'twa' | 'standalone' }) => post<{ applied: boolean; upToDate?: boolean; integration: string; summary: string; fixes: { path: string; reason: string; commit: string }[]; manualSteps: string[]; requiresSecrets: boolean; detectedCapabilities?: string[]; verificationChecks?: string[]; status?: string; actualCostUsd?: number; engine: string; usage?: { inputTokens: number; outputTokens: number }; buildVerified?: boolean; verificationMessage?: string }>('automation/integrate-api', body),
   exchangeNativeCode: async (code: string, verifier: string) => {
     const r = await request<{ ok: true; accessToken: string; user: AuthUser }>('auth/native/exchange', { method: 'POST', body: JSON.stringify({ code, verifier }), headers: { 'Content-Type': 'application/json' } });
     await saveNativeToken(r.accessToken); return r;
@@ -176,10 +176,6 @@ export const api = {
     post<{ ok: true }>('keystore', body),
   deleteKeystore: (repo: string) => request<{ ok: true }>(`keystore?repo=${enc(repo)}`, { method: 'DELETE' }),
   billingConfig: () => request<{ encryptionKey: string; currency: string; pricing: Record<BillingCycle, number>; pricingNgn?: Record<BillingCycle, number> }>('billing/config'),
-  creditCheckout: (body: {
-    pack: string;
-    card: { nonce: string; encrypted_card_number: string; encrypted_expiry_month: string; encrypted_expiry_year: string; encrypted_cvv: string };
-  }) => post<{ chargeId: string; reference: string; status: string; nextAction: any; redirectUrl?: string | null; pack: string; credits: number }>('billing/checkout', body),
   checkout: (body: {
     cycle: BillingCycle;
     card: {

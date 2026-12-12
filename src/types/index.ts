@@ -1,5 +1,5 @@
 export type PlanType = 'free' | 'pro';
-export type BillingCycle = 'monthly' | 'yearly';
+export type BillingCycle = 'daily' | 'monthly' | 'yearly';
 export type BuildTarget = 'apk' | 'appbundle' | 'split-per-abi';
 export type BuildMode = 'debug' | 'profile' | 'release';
 export type BuildStatus = 'queued' | 'running' | 'success' | 'failed' | 'cancelled';
@@ -234,9 +234,14 @@ export interface SubscriptionInfo {
   autoRenew?: boolean;
   graceUntil?: string;
   cancelledAt?: string;
+  /** Server-computed moment Pro stops, and the server clock when it was computed. */
+  proUntil?: string;
+  serverTime?: string;
 }
 
 export interface RateLimitState {
+  freeBuildsUsed: number;
+  freeBuildLimit: number;
   monthlyBuildsUsed: number;
   monthlyLimit: number;
   resetsAt: string;

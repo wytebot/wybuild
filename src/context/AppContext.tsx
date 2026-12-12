@@ -38,6 +38,7 @@ interface AppContextType {
   subscription: SubscriptionInfo;
   lifetimeFree: boolean;
   rateLimits: RateLimitState;
+  outOfFreeBuilds: boolean;
   openFlutterwaveCheckout: (cycle: BillingCycle) => void;
   cancelSubscription: () => Promise<void>;
   user: AuthUser | null;
@@ -148,7 +149,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [selectedRepo, setSelectedRepoState] = useState<string>('');
   const [inspections, setInspections] = useState<Record<string, RepoInspection>>({});
   const [usage, setUsage] = useState<UsageInfo>({ monthlyBuildsUsed: 0, monthlyLimit: 5, concurrentLimit: 1, resetsAt: '' });
-  const [subscription, setSubscription] = useState<SubscriptionInfo>(EMPTY_SUB);
+  const [rawSubscription, setRawSubscription] = useState<SubscriptionInfo>(EMPTY_SUB);
+  // Offset between the server clock and this device, so a wrong device clock can neither extend nor cut short Pro.
+  const clockSkewRef = useRef(0);
+  const [expiryTick, setExpiryTick] = useState(0);
+  const setSubscription = useCallback((next: SubscriptionInfo) => {
+    const server = Date.parse(next?.serverTime || '');
+    if (Number.isFinite(server)) clockSkewRef.current = server - Date.now();
+    setRawSubscription(next);
+  }, []);
+  // Pro is only ever shown as active while the server-stated end date is still in the future.
+  // Without this an open tab kept showing Pro after a daily/monthly pass had run out.
+  const subscription = useMemo<SubscriptionInfo>(() => {
+    if (rawSubscription.plan !== 'pro') return rawSubscription;
+    const end = Date.parse(rawSubscription.proUntil || (rawSubscription.status === 'active' ? rawSubscription.nextBillingDate : rawSubscription.graceUntil || '') || '');
+    if (Number.isFinite(end) && end > Date.now() + clockSkewRef.current) return rawSubscription;
+    return { ...EMPTY_SUB, customerEmail: rawSubscription.customerEmail };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rawSubscription, expiryTick]);
   const [lifetimeFree, setLifetimeFree] = useState(false);
 
   const [projects, setProjects] = useState<Project[]>([]);
@@ -339,13 +357,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       // Never let an absent payload crash the entire dashboard at render time.
       const incomingUsage = me?.usage;
       setUsage({
+        freeBuildsUsed: Number(incomingUsage?.freeBuildsUsed) || 0,
+        freeBuildLimit: Number(incomingUsage?.freeBuildLimit) || 10,
         monthlyBuildsUsed: Number.isFinite(Number(incomingUsage?.monthlyBuildsUsed)) ? Number(incomingUsage.monthlyBuildsUsed) : 0,
         monthlyLimit: Number.isFinite(Number(incomingUsage?.monthlyLimit)) ? Number(incomingUsage.monthlyLimit) : 5,
         concurrentLimit: Number.isFinite(Number(incomingUsage?.concurrentLimit)) ? Number(incomingUsage.concurrentLimit) : 1,
         resetsAt: typeof incomingUsage?.resetsAt === 'string' ? incomingUsage.resetsAt : '',
       });
       setSubscription(me.subscription ?? { ...EMPTY_SUB, customerEmail: me.user.email });
-      setLifetimeFree(!!me.lifetimeFree || ['wytebot', 'wytzbot'].includes(me.user.login.toLowerCase()));
+      setLifetimeFree(!!me.lifetimeFree || ['wytebot'].includes(me.user.login.toLowerCase()));
       setDefaultKeystore(!!me.defaultKeystore);
       setAuthState('authed');
     } catch (e) {
@@ -422,7 +442,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             setSubscription(verified.subscription);
             window.dispatchEvent(new CustomEvent('wybuild:payment-success', { detail: { subscription: verified.subscription } }));
             showToast('Payment verified by the server. Pro is active.');
-            setCurrentTab('billing');
+            setCurrentTab('plans');
           } else {
             showToast('Payment returned successfully, but Pro is still being verified. No access was unlocked yet.');
           }
@@ -436,13 +456,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Keep server-owned billing state fresh while a grace period is counting down, so the
-  // Free billing card returns automatically when Pro actually expires.
+  // Re-evaluate Pro exactly when it ends, then re-sync with the server (which is the real authority).
+  // setTimeout cannot hold more than ~24.8 days, so long passes re-arm in slices.
   useEffect(() => {
-    if (authState !== 'authed' || !['cancelled', 'past_due'].includes(subscription.status)) return;
-    const timer = window.setInterval(() => { void refreshMe(); }, 60_000);
-    return () => window.clearInterval(timer);
-  }, [authState, subscription.status, refreshMe]);
+    if (authState !== 'authed' || rawSubscription.plan !== 'pro') return;
+    const end = Date.parse(rawSubscription.proUntil || (rawSubscription.status === 'active' ? rawSubscription.nextBillingDate : rawSubscription.graceUntil || '') || '');
+    if (!Number.isFinite(end)) return;
+    const wait = Math.max(0, end - (Date.now() + clockSkewRef.current)) + 1000;
+    const timer = window.setTimeout(() => { setExpiryTick((n) => n + 1); void refreshMe(); }, Math.min(wait, 2_000_000_000));
+    return () => window.clearTimeout(timer);
+  }, [authState, rawSubscription, expiryTick, refreshMe]);
 
   // After sign-in every repo is loaded automatically; nothing has to be typed or "connected" first
   useEffect(() => {
@@ -506,12 +529,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const safeUsage = usage ?? { monthlyBuildsUsed: 0, monthlyLimit: 5, concurrentLimit: 1, resetsAt: '' };
   const resetMs = safeUsage.resetsAt ? Math.max(0, (Date.parse(safeUsage.resetsAt) || Date.now()) - Date.now()) : 0;
   const rateLimits: RateLimitState = {
+    freeBuildsUsed: safeUsage.freeBuildsUsed ?? 0,
+    freeBuildLimit: safeUsage.freeBuildLimit ?? 10,
     monthlyBuildsUsed: safeUsage.monthlyBuildsUsed,
     monthlyLimit: safeUsage.monthlyLimit,
     resetsAt: `00:00 UTC (in ${Math.floor(resetMs / 3600000)}h ${Math.floor((resetMs % 3600000) / 60000)}m)`,
     activeConcurrentBuilds: activeConcurrent,
     concurrentLimit: safeUsage.concurrentLimit,
   };
+
+  const outOfFreeBuilds = !lifetimeFree && subscription.plan !== 'pro' && rateLimits.freeBuildsUsed >= rateLimits.freeBuildLimit;
 
   const addProject = (newProj: Omit<Project, 'id' | 'createdAt' | 'updatedAt' | 'buildCount'>) => {
     const created: Project = {
@@ -565,21 +592,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const cancelSubscription = async () => {
     try {
       const r = await api.cancelSubscription();
-      showToast(`Subscription cancelled. Pro stays active for the 5-day grace period, until ${new Date(r.activeUntil).toLocaleString()}.`);
+      showToast(`Cancelled. Pro stays active until the end of the time you paid for: ${new Date(r.activeUntil).toLocaleString()}.`);
       await refreshMe();
     } catch (e) {
       showToast(errMsg(e));
     }
   };
 
-  const openFlutterwaveCheckout = (_cycle: BillingCycle) => {
-    // Legacy callers now open a one-time credit pack picker; recurring subscriptions are retired.
-    window.dispatchEvent(new CustomEvent('wybuild:credits-open', { detail: { pack: 'starter' } }));
+  const openFlutterwaveCheckout = (cycle: BillingCycle) => {
+    window.dispatchEvent(new CustomEvent('wybuild:checkout-open', { detail: { pack: cycle } }));
   };
 
   const triggerBuild = async (projectId: string, branch?: string): Promise<{ success: boolean; error?: string }> => {
     const proj = projects.find((p) => p.id === projectId);
     if (!proj) return { success: false, error: 'Project not found' };
+    if (outOfFreeBuilds) {
+      openFlutterwaveCheckout('monthly');
+      return { success: false, error: 'You have used your free builds. Choose a plan to keep building.' };
+    }
     const repo = repoFromUrl(proj.repoUrl);
     // Treat a project with saved TWA settings as an Android web-app project even
     // if older persisted project metadata still labels it as Flutter.
@@ -930,7 +960,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       refreshRepos(),
       selectedRepo ? discoverRepo(selectedRepo, true) : Promise.resolve(),
     ]);
-    // screens that keep their own local data (credits, releases) listen for this and reload
+    // screens that keep their own local data (releases) listen for this and reload
     window.dispatchEvent(new CustomEvent('wybuild:refresh'));
   }, [refreshMe, refreshRuns, refreshKeystores, refreshRepos, discoverRepo, selectedRepo]);
 
@@ -949,6 +979,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         subscription,
         lifetimeFree,
         rateLimits,
+        outOfFreeBuilds,
         openFlutterwaveCheckout,
         cancelSubscription,
         user,
