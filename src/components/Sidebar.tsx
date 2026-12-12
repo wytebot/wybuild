@@ -1,6 +1,6 @@
 import React from 'react';
 import { useApp } from '../context/AppContext';
-import { Home, Terminal, Wrench, KeyRound, HardDrive, CreditCard, Server, X, Smartphone, LogOut, Rocket, Bug, FolderKanban, HelpCircle } from 'lucide-react';
+import { Home, Terminal, Wrench, KeyRound, HardDrive, Server, X, Smartphone, LogOut, Rocket, Bug, FolderKanban, HelpCircle, Wallet } from 'lucide-react';
 
 interface SidebarProps { open: boolean; onClose: () => void; }
 
@@ -22,7 +22,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ open, onClose }) => {
     ['tools', 'Free tools', Wrench],
     ['devstudio', 'Dev Studio', HardDrive],
     ['settings', 'Keystore', KeyRound],
-    ['billing', 'Automation Credits', CreditCard],
+    ['plans', 'Billing', Wallet],
     ['howitworks', 'How it works', HelpCircle],
   ] as const;
   return <>
@@ -36,7 +36,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ open, onClose }) => {
         {items.map(([id,label,Icon]) => <button key={id} onClick={() => go(id, id === 'settings' ? 'keystore' : undefined)} className={`w-full min-h-11 px-3 rounded-lg flex items-center gap-3 text-sm ${currentTab===id ? 'bg-emerald-400/10 text-emerald-200 border border-emerald-400/15' : 'text-slate-400 hover:bg-white/[.03] hover:text-white'}`}><Icon className="w-4 h-4"/><span>{label}</span></button>)}
       </nav>
       <div className="m-3 p-3 shrink-0 rounded-lg bg-white/[.02] border border-white/[.05] text-[11px] text-slate-500">
-        <div className="flex justify-between"><span>{'Builds'}</span><span className="text-slate-300 font-mono">{'Unlimited'}</span></div>
+        <div className="flex justify-between"><span>{'Builds'}</span><span className="text-slate-300 font-mono">{lifetimeFree || subscription.plan === 'pro' ? 'Unlimited' : `${Math.max(0, rateLimits.freeBuildLimit - rateLimits.freeBuildsUsed)} free left`}</span></div>
       </div>
       <div className="wybuild-sidebar-footer mx-3 mb-2 border-t border-white/[.05] pt-2 shrink-0">
         <button onClick={() => setLegalOpen(v => !v)} className="w-full px-1 py-2 flex items-center justify-between text-[11px] font-semibold text-slate-500 hover:text-slate-300">

@@ -9,7 +9,7 @@ interface QuickBuildModalProps {
 }
 
 export const QuickBuildModal: React.FC<QuickBuildModalProps> = ({ isOpen, onClose }) => {
-  const { projects, triggerBuild, subscription, rateLimits, openFlutterwaveCheckout, lifetimeFree } = useApp();
+  const { projects, triggerBuild, subscription, rateLimits, openFlutterwaveCheckout } = useApp();
   const [selectedProjectId, setSelectedProjectId] = useState<string>(projects[0]?.id || '');
   const [branchOverride, setBranchOverride] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -48,15 +48,15 @@ export const QuickBuildModal: React.FC<QuickBuildModalProps> = ({ isOpen, onClos
         {/* Rate limit warning if on Free tier */}
         {!isPro ? (
           <div className="p-3 rounded bg-slate-950 border border-slate-800 text-xs flex items-center justify-between">
-            <span className="text-slate-400">Monthly Successful Builds:</span>
+            <span className="text-slate-400">Free successful builds:</span>
             <span className="font-mono text-emerald-400 font-bold">
-              {rateLimits.monthlyBuildsUsed} of {rateLimits.monthlyLimit} builds used
+              {Math.min(rateLimits.freeBuildsUsed, rateLimits.freeBuildLimit)} of {rateLimits.freeBuildLimit} used
             </span>
           </div>
         ) : (
           <div className="p-3 rounded bg-amber-500/10 border border-amber-500/30 text-xs text-amber-300 flex items-center gap-2">
             <Zap className="w-4 h-4 text-amber-400 fill-amber-400" />
-            <span>{lifetimeFree ? 'Free Forever account · builds use no credits' : '3 credits per successful build · failed builds refunded · no monthly subscription'}</span>
+            <span>Uses your GitHub Actions minutes</span>
           </div>
         )}
 

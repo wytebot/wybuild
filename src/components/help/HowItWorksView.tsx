@@ -63,7 +63,7 @@ const STEPS: Step[] = [
     ],
     notes: [
       { problem: 'The build stops with "This repository has a build script, but it failed."', fix: 'WyBuild never swaps your source for the live URL. Run npm ci && npm run build on your own machine, fix the error, commit, and build again. Static-export frameworks can add a build:capacitor-web script.' },
-      { problem: 'The app cannot reach its server after install.', fix: 'A standalone Capacitor app loads its interface from bundled files at https://localhost; there is no server behind that address. Use MORE → Backend & sign-in survival settings to set your public HTTPS API base URL, configure a supported native sign-in handoff, and review the compatibility report before building. WyBuild blocks unresolved critical issues before reserving credits unless you explicitly acknowledge the risk. If the shell itself is blank, the startup diagnostic reports a JavaScript crash separately from a backend outage.' },
+      { problem: 'The app cannot reach its server after install.', fix: 'A standalone Capacitor app loads its interface from bundled files at https://localhost; there is no server behind that address. Use MORE → Backend & sign-in survival settings to set your public HTTPS API base URL, configure a supported native sign-in handoff, and review the compatibility report before building. WyBuild blocks unresolved critical issues before building unless you explicitly acknowledge the risk. If the shell itself is blank, the startup diagnostic reports a JavaScript crash separately from a backend outage.' },
       { problem: 'A selected feature is not supported by the detected engine.', fix: 'The build stops with an explanation instead of ignoring the feature. For example, push and native Firebase sign-in need a Capacitor source build, and Share target needs the URL shell. Clear the feature or change the project.' },
       { problem: 'Native features are greyed out or refused with the TWA shell.', fix: 'The Trusted Web Activity shell lets Chrome render the site, so no bridge exists. Switch to the Standard (standalone) shell.' },
     ],
@@ -100,18 +100,16 @@ const STEPS: Step[] = [
   },
   {
     title: 'Start the build',
-    summary: 'Press Build. WyBuild reserves credits, dispatches the workflow and follows the run.',
+    summary: 'Press Build. WyBuild dispatches the workflow and follows the run.',
     points: [
-      'Each Web → Android build reserves 5 credits. Failed or undispatched builds are intended to be refunded automatically; check the credit history if a run fails. Native-feature setup actions and package/version edits may cost additional credits when changed.',
+      'Free accounts get 10 successful builds, once. Failed builds do not count. After that, choose a plan on the Billing page.',
       'The build uses your GitHub Actions minutes. Public repositories are free; private repositories use your plan quota.',
       'WyBuild limits how many builds run at once per account.',
     ],
-    tab: { id: 'billing', label: 'Open Automation Credits' },
+    tab: { id: 'plans', label: 'Open Billing' },
     notes: [
-      { problem: 'Not enough credits (INSUFFICIENT_CREDITS).', fix: 'Buy a one-time credit pack under Automation Credits. Credits do not expire.' },
       { problem: 'Concurrent build limit reached (CONCURRENCY).', fix: 'Wait for a running build to finish, then start again.' },
       { problem: 'GitHub API rate limit reached (GITHUB_RATE_LIMIT).', fix: 'Wait until the time shown in the message and retry.' },
-      { problem: 'Another credit activity is updating your balance (CREDITS_BUSY).', fix: 'Retry in a few seconds.' },
     ],
   },
   {
@@ -193,17 +191,6 @@ const ARCHITECTURE_GUIDES = [
       'Install the APK on a real Android device and test login/logout, API calls, file picking, uploads/downloads, notifications, refresh gestures, deep links, back navigation and offline/network recovery.',
       'Before publishing an update, check package ID, version name/code, signing fingerprint and release artifacts. Keep a known-good build available for rollback.'
     ]
-  },
-  {
-    title: 'Credits: what should be charged again?',
-    badge: 'Avoid paying twice for unchanged setup',
-    body: 'The server charges setup/integration credits only when a feature or permission is new compared with that account’s last accepted build configuration. Rebuilding unchanged settings does not charge those setup credits again. The server—not the UI—decides the difference and reserves the credits.',
-    points: [
-      'The first build normally includes the build charge plus any package/version edits and newly selected native-feature or permission setup charges. A version edit is charged when you change the saved version name, not merely because you rebuild.',
-      'Later builds should charge the build charge and any actual version edit only. Setup credits apply only to features or permissions not already included in the project’s saved configuration.',
-      'Previously selected features and permissions are compared on the server against the last accepted build configuration for that account and repository; they are not charged again just because the user rebuilds.',
-      'New feature and permission costs are reserved when you start the build, not when you tap a checkbox. Removing a feature does not refund a previous setup charge. Failed dispatch/setup refunds the full reservation; a later failed Android build refunds the 5 build credits, while setup charges remain because that configuration was accepted for the build.'
-    ]
   }
 ];
 
@@ -266,7 +253,7 @@ export const HowItWorksView: React.FC = () => {
         <LifeBuoy className="w-5 h-5 text-emerald-300 shrink-0 mt-0.5" />
         <div className="text-sm text-slate-400">
           <p className="text-slate-200 font-medium">Still stuck?</p>
-          <p className="mt-1">Open the failed run in the Errors tab and run WyBuild diagnosis, or copy the error code in capital letters (for example NO_KEYSTORE) and match it to the notes above. Builds stay free of charge when they fail, since the reserved credits are refunded.</p>
+          <p className="mt-1">Open the failed run in the Errors tab and run WyBuild diagnosis, or copy the error code in capital letters (for example NO_KEYSTORE) and match it to the notes above.</p>
           <button type="button" onClick={() => setCurrentTab('errors')} className="mt-3 min-h-10 px-3 rounded-lg border border-emerald-400/30 text-emerald-200 text-xs font-medium inline-flex items-center gap-2 hover:bg-emerald-400/10">Open Errors<ArrowRight className="w-3.5 h-3.5" /></button>
         </div>
       </section>
