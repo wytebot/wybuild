@@ -15,7 +15,7 @@ const PAGES = [
   ['tools', 'Free tools', 'free developer tools'],
   ['team', 'Team', 'team members access'],
   ['settings', 'Keystore', 'release signing keystore'],
-  ['billing', 'Automation Credits', 'one-time credit wallet for WyBuild automation'],
+  ['plans', 'Billing', 'billing plans daily monthly yearly price payment'],
   ['howitworks', 'How it works', 'help guide steps errors troubleshooting fix'],
 ] as const;
 
