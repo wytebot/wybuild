@@ -1,4 +1,5 @@
-# wybuild-twa-workflow-version: 57
+# wybuild-twa-workflow-version: 58
+# v58: Native FCM build-finished notifications with authenticated workflow callback and log deep links.
 # v57: API 36 auto-alignment, bundletool AAB validation, API 35 smoke test, strict APK signature checks.
 # v54: Kotlin MainActivity support for WyBuild-generated Capacitor plugins; retains committed native Android projects.
 # v53: Committed android/ projects with native NDK/CMake code (DFox Oboe engine): merge capacitor.config.ts, install NDK/CMake, verify the .so is in the APK.
@@ -76,6 +77,7 @@ jobs:
       SIGN_MODE: ${{ inputs.sign_mode }}
       NEXT_PUBLIC_API_BASE_URL: ${{ vars.NEXT_PUBLIC_API_BASE_URL }}
       NEXT_PUBLIC_GOOGLE_WEB_CLIENT_ID: ${{ vars.NEXT_PUBLIC_GOOGLE_WEB_CLIENT_ID }}
+      GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }} # Firebase Android config for the WyBuild app's own package ID
       WB_OUT: ${{ github.workspace }}/.wybuild-out
       WB_TOOLS: ${{ github.workspace }}/.wybuild-tools
       WYBUILD_NATIVE_SMOKE_TEST: ${{ vars.WYBUILD_NATIVE_SMOKE_TEST || 'false' }}
@@ -109,6 +111,26 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@v5
+
+      - name: Enable native build notifications for the WyBuild app
+        env:
+          TWA_CONFIG: ${{ inputs.twa_config }}
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          node <<'NODE'
+          const fs = require('fs');
+          const cfg = JSON.parse(process.env.TWA_CONFIG || '{}');
+          const ownPackages = ['app.wybuildblack.vercel', 'app.wybuildapk.vercel', 'app.wybuild.vercel'];
+          const firebaseFile = ['google-services.json', 'config/android/google-services.json', 'android/app/google-services.json', 'app/google-services.json'].some((f) => fs.existsSync(f));
+          const hasFirebase = firebaseFile || !!String(process.env.GOOGLE_SERVICES_JSON_BASE64 || '').trim();
+          if (ownPackages.includes(String(cfg.packageId || '')) && hasFirebase) {
+            cfg.nativeFeatures = [...new Set([...(Array.isArray(cfg.nativeFeatures) ? cfg.nativeFeatures : []), 'push'])];
+            fs.appendFileSync(process.env.GITHUB_ENV, 'TWA_CONFIG=' + JSON.stringify(cfg) + '\n');
+            console.log('Native FCM build notifications enabled for the WyBuild app.');
+          } else if (ownPackages.includes(String(cfg.packageId || ''))) {
+            console.log('::warning::Native build notifications need GOOGLE_SERVICES_JSON_BASE64 (or a matching google-services.json) and the Firebase service account on the WyBuild server.');
+          }
+          NODE
 
       - name: Set up Node
         uses: actions/setup-node@v5
@@ -1490,3 +1512,25 @@ jobs:
           done
           echo "::error::Timed out after 20 minutes waiting for WyBuild to sign this build. Start a new build from WyBuild."
           exit 1
+
+      - name: Notify registered devices when the build finishes
+        if: ${{ always() }}
+        env:
+          WB_APP_URL: "https://wybuild-black.vercel.app"
+          WB_TICKET: ${{ inputs.wb_ticket }}
+          WB_CONCLUSION: ${{ job.status }}
+          WB_RUN_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          echo "::add-mask::$WB_RUN_TOKEN"
+          case "$WB_APP_URL" in https://*) ;; *) echo "::warning::Build notification skipped: WyBuild API URL is not configured."; exit 0 ;; esac
+          case "$WB_CONCLUSION" in success|failure|cancelled) ;; *) WB_CONCLUSION=failure ;; esac
+          jq -n --arg t "$WB_TICKET" --arg repo "$GITHUB_REPOSITORY" --arg run "$GITHUB_RUN_ID" --arg att "$GITHUB_RUN_ATTEMPT" --arg conclusion "$WB_CONCLUSION" --arg tok "$WB_RUN_TOKEN" \
+            '{ticket:$t, repo:$repo, runId:$run, runAttempt:$att, conclusion:$conclusion, token:$tok}' > "$RUNNER_TEMP/wb-notify.json"
+          CODE="$(curl -sS --retry 2 --retry-delay 2 --retry-all-errors -m 30 -o "$RUNNER_TEMP/wb-notify-resp.json" -w '%{http_code}' \
+            -H 'Content-Type: application/json' --data @"$RUNNER_TEMP/wb-notify.json" "${WB_APP_URL%/}/api/build/notify" || echo 000)"
+          if [ "$CODE" = "200" ]; then
+            echo "WyBuild build-finished notification delivered: $(jq -r '.sent // 0' "$RUNNER_TEMP/wb-notify-resp.json" 2>/dev/null) device(s)."
+          else
+            echo "::warning::Build finished, but native notification delivery was unavailable (HTTP $CODE). $(jq -r '.error // empty' "$RUNNER_TEMP/wb-notify-resp.json" 2>/dev/null)"
+          fi
