@@ -123,20 +123,23 @@ async function twaStaleFiles(session, repo, branch, req) {
 const SESSION_COOKIE = 'wb_session';
 const STATE_COOKIE = 'wb_state';
 const STALE_ACTIVE_MS = 3 * 60 * 60 * 1000;
-const LIFETIME_FREE_LOGINS = new Set(['wytebot', 'wytzbot', ...String(process.env.WYBUILD_FREE_LOGINS || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean)]);
-const FREE_FOREVER_BALANCE = 999999;
+const LIFETIME_FREE_LOGINS = new Set(['wytebot', ...String(process.env.WYBUILD_FREE_LOGINS || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean)]);
+// Free accounts get this many successful builds, once (no monthly reset).
+const FREE_BUILD_LIMIT = 10;
 const PLANS = {
-  // Cloud builds run in the connected user's GitHub Actions account; WyBuild diagnosis/repair uses the separate automation credit wallet.
+  // Cloud builds run in the connected user's GitHub Actions account.
   free: { monthlyLimit: Number.MAX_SAFE_INTEGER, concurrentLimit: 3 },
   pro: { monthlyLimit: Number.MAX_SAFE_INTEGER, concurrentLimit: 5 },
   lifetimeFree: { monthlyLimit: Number.MAX_SAFE_INTEGER, concurrentLimit: 5 },
 };
 // USD is the billing currency. NGN values are display equivalents only;
 // Flutterwave continues to charge/verify the configured USD amount.
-const PRICING = { monthly: 9.99, yearly: 99 };
-const PRICING_NGN = { monthly: 15000, yearly: 150000 };
-const CANCELLATION_GRACE_MS = 5 * 24 * 60 * 60 * 1000;
-const RENEWAL_FAILURE_GRACE_MS = 5 * 24 * 60 * 60 * 1000;
+const PRICING = { daily: 0.5, monthly: 5, yearly: 50 };
+const PRICING_NGN = { daily: 750, monthly: 7500, yearly: 75000 };
+// Passes are one-time purchases. Cancelling never adds time (and never removes paid time):
+// access always ends at the paid-through date. Only legacy past_due rows may carry a grace date.
+const PENDING_CHARGE_TTL_S = 60 * 60 * 24 * 14; // a slow 3-DS/OTP charge must still be activatable when it settles
+const APPLIED_REFS_KEPT = 50;
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const SECRET_NAMES = ['WB_KEYSTORE_BASE64', 'WB_KEYSTORE_PASSWORD', 'WB_KEY_ALIAS', 'WB_KEY_PASSWORD'];
 
@@ -536,71 +539,64 @@ function isLifetimeFree(login) {
   return LIFETIME_FREE_LOGINS.has(String(login || '').trim().toLowerCase());
 }
 
+/** Add one billing cycle without calendar overflow (Jan 31 + 1 month = Feb 28/29, never Mar 3). */
+function addBillingCycle(from, cycle) {
+  const d = new Date(from.getTime());
+  const day = d.getUTCDate();
+  if (cycle === 'daily') { d.setUTCDate(day + 1); return d; }
+  const months = cycle === 'yearly' ? 12 : 1;
+  d.setUTCDate(1);
+  d.setUTCMonth(d.getUTCMonth() + months);
+  const lastDay = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate();
+  d.setUTCDate(Math.min(day, lastDay));
+  return d;
+}
+
+const timeMs = (v) => { const t = new Date(v || 0).getTime(); return Number.isFinite(t) ? t : 0; };
+
+/** The single source of truth for when a stored subscription stops granting Pro (epoch ms, 0 = never). */
+function subscriptionEndMs(sub) {
+  if (!sub || sub.plan !== 'pro') return 0;
+  const paid = timeMs(sub.nextBillingDate);
+  const grace = timeMs(sub.graceUntil);
+  if (sub.status === 'active') return paid;
+  if (sub.status === 'cancelled') return Math.max(paid, grace); // a cancelled pass keeps what was paid for
+  if (sub.status === 'past_due') return grace; // legacy renewal-failure rows only
+  return 0; // unknown status never unlocks Pro
+}
+
 async function getSubscription(login) {
   const sub = (await kv.get(`wb:sub:${login}`)) || (await kv.get(`ff:sub:${login}`));
-  if (!sub || sub.plan !== 'pro') return null;
-  const until = new Date(sub.nextBillingDate || 0).getTime();
-  const grace = new Date(sub.graceUntil || 0).getTime();
-  if ((sub.status === 'active' && until > Date.now()) || ((sub.status === 'past_due' || sub.status === 'cancelled') && grace > Date.now())) return sub;
-  return null;
+  const end = subscriptionEndMs(sub);
+  if (!end || end <= Date.now()) return null;
+  return sub;
+}
+
+/** What the browser may see: no customer/payment-method ids, plus an explicit server-computed expiry. */
+function publicSubscription(sub) {
+  if (!sub) return null;
+  const end = subscriptionEndMs(sub);
+  return {
+    plan: 'pro',
+    billingCycle: sub.billingCycle,
+    status: sub.status,
+    nextBillingDate: sub.nextBillingDate,
+    graceUntil: sub.graceUntil || undefined,
+    cancelledAt: sub.cancelledAt || undefined,
+    autoRenew: false,
+    amount: sub.amount,
+    currency: sub.currency,
+    flwTransactionRef: sub.flwTransactionRef,
+    customerEmail: sub.customerEmail || '',
+    cardLast4: sub.cardLast4,
+    cardBrand: sub.cardBrand,
+    proUntil: end ? new Date(end).toISOString() : undefined,
+    serverTime: new Date().toISOString(),
+  };
 }
 
 const utcMonth = (d = new Date()) => d.toISOString().slice(0, 7);
 
-/* ---------------------------- Automation credits --------------------------- */
-// Automation credits are non-expiring, one-time purchases. WyBuild's deterministic engine uses no AI provider.
-// Credits pay for deterministic automation operations, repository inspection, and integration workflows; they are not AI-token charges.
-const CREDIT_PACKS = {
-  starter: { credits: 100, amount: 4.99, currency: 'USD', ngn: 7500 },
-  builder: { credits: 250, amount: 9.99, currency: 'USD', ngn: 15000 },
-  studio: { credits: 700, amount: 24.99, currency: 'USD', ngn: 37500 },
-};
-const AUTOMATION_ENGINE = 'WyBuild Deterministic Automation Engine v1';
-async function creditsFor(login) {
-  if (isLifetimeFree(login)) return { balance: FREE_FOREVER_BALANCE, updatedAt: null, unlimited: true };
-  let wallet = await kv.get(`wb:credits:${login}`);
-  if (!wallet) {
-    wallet = { balance: 10, starterGranted: true, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
-    const claimed = await kv.set(`wb:credits:${login}`, wallet, { nx: true });
-    if (!claimed) wallet = await kv.get(`wb:credits:${login}`) || wallet;
-  }
-  return { balance: Math.max(0, Number(wallet.balance || 0)), updatedAt: wallet.updatedAt || null };
-}
-async function debitCredits(login, amount, reason, metadata = {}) {
-  if (isLifetimeFree(login)) return FREE_FOREVER_BALANCE; // Free Forever accounts are never charged
-  // Short per-user lock prevents simultaneous automation operations from spending the same wallet balance.
-  const lockKey = `wb:credits-lock:${login}`;
-  const locked = await kv.set(lockKey, crypto.randomUUID(), { nx: true, ex: 30 });
-  if (!locked) throw new HttpError(409, 'Another automation activity is updating your credit balance. Retry in a few seconds.', 'CREDITS_BUSY');
-  try {
-    const key = `wb:credits:${login}`;
-    const wallet = (await kv.get(key)) || { balance: 10, starterGranted: true };
-    const balance = Math.max(0, Number(wallet.balance || 0));
-    const debit = Math.max(0, Math.ceil(Number(amount) || 0));
-    if (balance < debit) throw new HttpError(402, `This automation activity needs ${debit} credits; your balance is ${balance}. Buy a one-time credit pack to continue.`, 'INSUFFICIENT_CREDITS', { details: { balance, required: debit } });
-    const next = { ...wallet, balance: balance - debit, updatedAt: new Date().toISOString() };
-    await Promise.all([
-      kv.set(key, next),
-      kv.set(`wb:credit-ledger:${login}:${Date.now()}-${crypto.randomBytes(3).toString('hex')}`, { delta: -debit, reason, metadata, at: new Date().toISOString() }, { ex: 60 * 60 * 24 * 365 }),
-    ]);
-    return next.balance;
-  } finally { await kv.del(lockKey).catch(() => {}); }
-}
-async function refundCredits(login, amount, reason, metadata = {}) {
-  if (isLifetimeFree(login)) return FREE_FOREVER_BALANCE;
-  const lockKey = `wb:credits-lock:${login}`;
-  const locked = await kv.set(lockKey, crypto.randomUUID(), { nx: true, ex: 30 });
-  if (!locked) throw new HttpError(409, 'Another credit activity is updating this wallet. Retry shortly.', 'CREDITS_BUSY');
-  try {
-    const key = `wb:credits:${login}`;
-    const wallet = (await kv.get(key)) || { balance: 0, starterGranted: true };
-    const refund = Math.max(0, Math.ceil(Number(amount) || 0));
-    const next = { ...wallet, balance: Math.max(0, Number(wallet.balance || 0)) + refund, updatedAt: new Date().toISOString() };
-    await kv.set(key, next);
-    await kv.set(`wb:credit-ledger:${login}:refund-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`, { delta: refund, reason, metadata, at: new Date().toISOString() }, { ex: 60 * 60 * 24 * 365 });
-    return next.balance;
-  } finally { await kv.del(lockKey).catch(() => {}); }
-}
 function scrubBuildLogs(text) {
   return String(text || '').replace(/(gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|Bearer\s+[A-Za-z0-9._-]{20,}|AIza[0-9A-Za-z_-]{30,})/g, '[REDACTED_SECRET]')
     .replace(/(password|secret|token|api[_-]?key)\s*[:=]\s*[^\s,;]+/gi, '$1=[REDACTED]')
@@ -670,22 +666,14 @@ function diagnoseLogs(logs, build) {
 
 async function wybuildDiagnose(session, repo, runId) {
   const { build, logs } = await getFailedBuildContext(session, repo, runId);
-  const baseCharge = 2;
-  const balance = await creditsFor(session.login);
-  if (!isLifetimeFree(session.login) && balance.balance < baseCharge) throw new HttpError(402, `WyBuild Build Doctor costs ${baseCharge} credits; your balance is ${balance.balance}.`, 'INSUFFICIENT_CREDITS', { details: { balance: balance.balance, required: baseCharge } });
-  const charged = isLifetimeFree(session.login) ? FREE_FOREVER_BALANCE : await debitCredits(session.login, baseCharge, 'wybuild_diagnosis', { repo, runId: String(runId), engine: 'rules-v1' });
-  return { diagnosis: diagnoseLogs(logs, build), engine: 'WyBuild Rules Engine v1', creditsCharged: isLifetimeFree(session.login) ? 0 : baseCharge, creditsRemaining: charged, balance: { ...balance, balance: charged } };
+  return { diagnosis: diagnoseLogs(logs, build), engine: 'WyBuild Rules Engine v1' };
 }
 async function wybuildFix(session, repo, runId, branchHint) {
   const { build, logs } = await getFailedBuildContext(session, repo, runId);
   const branch = String(branchHint || build.branch || '').slice(0, 120);
   if (!branch || branch !== build.branch) throw new HttpError(400, 'The repair branch does not match the failed build branch.', 'BRANCH_MISMATCH');
-  const baseCharge = 6;
-  const wallet = await creditsFor(session.login);
-  if (!isLifetimeFree(session.login) && wallet.balance < baseCharge) throw new HttpError(402, `WyBuild automated repair analysis costs ${baseCharge} credits; your balance is ${wallet.balance}.`, 'INSUFFICIENT_CREDITS', { details: { balance: wallet.balance, required: baseCharge } });
-  const charged = isLifetimeFree(session.login) ? FREE_FOREVER_BALANCE : await debitCredits(session.login, baseCharge, 'wybuild_repair_analysis', { repo, runId: String(runId), engine: 'rules-v1' });
   const diagnosis = diagnoseLogs(logs, build);
-  return { applied: false, summary: `WyBuild inspected the failed run using its verified repair rules. ${diagnosis.title} was identified, but this rule does not have a safe, fully deterministic source patch, so no repository files were changed. Follow the specific steps below.`, fixes: [], settingsChanges: [], manualSteps: [...diagnosis.suggestions, ...(diagnosis.manualSteps || [])], diagnosis, engine: 'WyBuild Rules Engine v1', creditsCharged: isLifetimeFree(session.login) ? 0 : baseCharge, creditsRemaining: charged };
+  return { applied: false, summary: `WyBuild inspected the failed run using its verified repair rules. ${diagnosis.title} was identified, but this rule does not have a safe, fully deterministic source patch, so no repository files were changed. Follow the specific steps below.`, fixes: [], settingsChanges: [], manualSteps: [...diagnosis.suggestions, ...(diagnosis.manualSteps || [])], diagnosis, engine: 'WyBuild Rules Engine v1' };
 }
 const API_INTEGRATIONS = {
   rest_api: { label: 'REST API client', requiredPackages: [], guidance: 'Create a typed, reusable fetch client with base URL configuration, JSON/error handling, timeout and safe response parsing. Never hardcode credentials.' },
@@ -779,7 +767,7 @@ async function createAtomicIntegrationCommit(session, repo, branch, changes, int
     // A network timeout can occur after GitHub accepted the update. Verify before refunding.
     const observed = await ghJson(session, refPath, undefined, 'verifying atomic integration commit').catch(() => null);
     if (observed?.object?.sha !== commit.sha) {
-      if (!observed && updateError) throw new HttpError(503, 'GitHub’s response was lost while applying the integration. WyBuild could not verify whether the branch moved; credits were retained to avoid a double-commit/refund race. Check the branch commit history before retrying.', 'INTEGRATION_COMMIT_UNCERTAIN');
+      if (!observed && updateError) throw new HttpError(503, 'GitHub’s response was lost while applying the integration. WyBuild could not verify whether the branch moved. Check the branch commit history before retrying.', 'INTEGRATION_COMMIT_UNCERTAIN');
       if (update) {
         const d = describeGithubFailure(update, data, 'updating branch with atomic integration commit', `PATCH ${updateRefPath}`);
         const original = new HttpError(d.http, d.message, d.code, { hint: d.hint, details: d.details });
@@ -818,8 +806,6 @@ async function wybuildIntegrateApi(session, repo, branchHint, integrationId, use
   if (!integration || !template) throw new HttpError(400, 'This integration does not yet have a verified deterministic WyBuild template. Choose a supported catalog integration.', 'UNSUPPORTED_DETERMINISTIC_INTEGRATION');
   const branch = String(branchHint || '').trim().slice(0, 120);
   if (!branch || !/^[A-Za-z0-9._/-]{1,120}$/.test(branch) || branch.includes('..') || branch.startsWith('/') || branch.endsWith('/')) throw new HttpError(400, 'Choose a valid repository branch.', 'BAD_BRANCH');
-  const wallet = await creditsFor(session.login); const baseCharge = 8;
-  if (!isLifetimeFree(session.login) && wallet.balance < baseCharge) throw new HttpError(402, `WyBuild integration automation costs ${baseCharge} credits. Your balance is ${wallet.balance}.`, 'INSUFFICIENT_CREDITS', { details: { balance: wallet.balance, required: baseCharge } });
   const tree = await ghJson(session, `/repos/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`, undefined, 'inspecting repository for deterministic integration');
   const paths = (tree.tree || []).filter((x) => x.type === 'blob').map((x) => x.path);
   const treeEntryByPath = new Map((tree.tree || []).filter((x) => x.type === 'blob').map((x) => [x.path, x]));
@@ -893,7 +879,6 @@ async function wybuildIntegrateApi(session, repo, branchHint, integrationId, use
   if (integrationId === 'haptics') manualSteps.push('Import wybuildHaptic and invoke it from a user gesture; browser vibration support varies by device.');
   if (integrationId === 'clipboard') manualSteps.push('Import the clipboard helper and call it from an explicit user gesture; clipboard read access may be denied by the browser or OS.');
   if (!pkgEntry && integrationId !== 'rest_api' && integrationId !== 'analytics' && integrationId !== 'payments' && integrationId !== 'firebase_auth' && integrationId !== 'offline_cache') manualSteps.push('Repository has no root package.json; native plugin installation could not be verified.');
-  const charged = isLifetimeFree(session.login) ? FREE_FOREVER_BALANCE : await debitCredits(session.login, baseCharge, 'wybuild_deterministic_integration', { repo, branch, integrationId, engine: 'templates-v1' });
   let committed = false;
   try {
     const refPath = `/repos/${repo}/git/ref/heads/${branch.split('/').map(encodeURIComponent).join('/')}`;
@@ -918,16 +903,13 @@ async function wybuildIntegrateApi(session, repo, branchHint, integrationId, use
       commitChanges.push(change);
     }
     if (!commitChanges.length) {
-      let balanceAfter = charged;
-      if (!isLifetimeFree(session.login) && baseCharge > 0) balanceAfter = await refundCredits(session.login, baseCharge, 'wybuild_integration_unchanged_refund', { repo, branch, integrationId }).catch(() => charged);
       committed = true; // nothing to roll back in the catch handler
-      return { applied: true, upToDate: true, integration: integration.label, summary: `${integration.label} helper is already up to date on ${branch}. No commit was needed and no credits were charged.`, fixes: [], manualSteps, requiresSecrets, engine: 'WyBuild Deterministic Integration Engine v1', creditsCharged: 0, creditsRemaining: isLifetimeFree(session.login) ? FREE_FOREVER_BALANCE : balanceAfter, detectedCapabilities: [`${integration.label} helper already matches the current template`], verificationChecks: ['Run the project typecheck/build command'], status: 'up_to_date', buildVerified: false, verificationMessage: 'Nothing changed.' };
+      return { applied: true, upToDate: true, integration: integration.label, summary: `${integration.label} helper is already up to date on ${branch}. No commit was needed.`, fixes: [], manualSteps, requiresSecrets, engine: 'WyBuild Deterministic Integration Engine v1', detectedCapabilities: [`${integration.label} helper already matches the current template`], verificationChecks: ['Run the project typecheck/build command'], status: 'up_to_date', buildVerified: false, verificationMessage: 'Nothing changed.' };
     }
     const commits = await createAtomicIntegrationCommit(session, repo, branch, commitChanges, integration.label);
     committed = true;
-    return { applied: true, integration: integration.label, summary: `WyBuild ${updatingExisting ? 'updated the existing' : 'installed a new'} deterministic ${integration.label} helper module without calling an AI provider. The helper is committed atomically. It is not marked build-verified until the repository is rebuilt and tested.`, fixes: commits, manualSteps, requiresSecrets, engine: 'WyBuild Deterministic Integration Engine v1', creditsCharged: isLifetimeFree(session.login) ? 0 : baseCharge, creditsRemaining: charged, detectedCapabilities: [`Repository branch inspected (${paths.length} tracked files)`, updatingExisting ? `Existing ${integration.label} helper updated in place` : `New ${integration.label} helper created`, pkgEntry ? 'Root package.json detected' : 'No root package.json detected', pluginName ? `${pluginName} ${packageContent ? 'added' : 'checked'}` : 'No native plugin dependency required'], verificationChecks: ['Confirm the new helper file is present in the commit', 'Run the project typecheck/build command', 'Import the helper from the application UI and handle its errors', 'Build the Android package and test the feature on a device'], status: manualSteps.length ? 'committed_with_setup_steps' : 'committed_unverified', buildVerified: false, verificationMessage: 'Source helper committed; rebuild and run the checklist before treating the integration as verified.' };
+    return { applied: true, integration: integration.label, summary: `WyBuild ${updatingExisting ? 'updated the existing' : 'installed a new'} deterministic ${integration.label} helper module without calling an AI provider. The helper is committed atomically. It is not marked build-verified until the repository is rebuilt and tested.`, fixes: commits, manualSteps, requiresSecrets, engine: 'WyBuild Deterministic Integration Engine v1', detectedCapabilities: [`Repository branch inspected (${paths.length} tracked files)`, updatingExisting ? `Existing ${integration.label} helper updated in place` : `New ${integration.label} helper created`, pkgEntry ? 'Root package.json detected' : 'No root package.json detected', pluginName ? `${pluginName} ${packageContent ? 'added' : 'checked'}` : 'No native plugin dependency required'], verificationChecks: ['Confirm the new helper file is present in the commit', 'Run the project typecheck/build command', 'Import the helper from the application UI and handle its errors', 'Build the Android package and test the feature on a device'], status: manualSteps.length ? 'committed_with_setup_steps' : 'committed_unverified', buildVerified: false, verificationMessage: 'Source helper committed; rebuild and run the checklist before treating the integration as verified.' };
   } catch (e) {
-    if (!committed && !isLifetimeFree(session.login) && charged > 0 && e?.code !== 'INTEGRATION_COMMIT_UNCERTAIN') await refundCredits(session.login, charged, 'wybuild_integration_failed_refund', { repo, branch, integrationId, errorCode: e?.code || 'INTEGRATION_FAILED' }).catch((refundError) => console.error('[wybuild/integrate] refund failed', { login: session.login, repo, branch, integrationId, error: String(refundError?.message || refundError) }));
     throw e;
   }
 }
@@ -938,10 +920,11 @@ async function usageFor(login) {
   const plan = lifetimeFree ? PLANS.lifetimeFree : sub ? PLANS.pro : PLANS.free;
   const [usedRaw, pendingRaw] = await Promise.all([kv.get(`wb:month:${login}:${utcMonth()}`), kv.get(`wb:pending:${login}:${utcMonth()}`)]);
   const used = Number(usedRaw || 0);
+  const freeBuildsUsed = sub || lifetimeFree ? 0 : (await kv.smembers(`wb:freedone:${login}`)).length;
   const pending = Number(pendingRaw || 0);
   const now = new Date();
   const next = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
-  return { sub, plan, lifetimeFree, usage: { monthlyBuildsUsed: used, pendingBuilds: pending, monthlyLimit: plan.monthlyLimit, concurrentLimit: plan.concurrentLimit, resetsAt: next.toISOString() } };
+  return { sub, plan, lifetimeFree, usage: { freeBuildsUsed, freeBuildLimit: FREE_BUILD_LIMIT, monthlyBuildsUsed: used, pendingBuilds: pending, monthlyLimit: plan.monthlyLimit, concurrentLimit: plan.concurrentLimit, resetsAt: next.toISOString() } };
 }
 
 async function getCharge(chargeId) {
@@ -950,13 +933,30 @@ async function getCharge(chargeId) {
   return r.data;
 }
 
+/** Serialise read-modify-write of one account's subscription so two settling charges can never overwrite each other. */
+async function withSubscriptionLock(login, fn) {
+  const key = `wb:sublock:${login}`;
+  const token = crypto.randomUUID();
+  let held = false;
+  for (let i = 0; i < 20 && !held; i++) {
+    held = !!(await kv.set(key, token, { nx: true, ex: 30 }));
+    if (!held) await new Promise((r) => setTimeout(r, 150 + Math.floor(Math.random() * 100)));
+  }
+  if (!held) throw new HttpError(503, 'Your subscription is being updated. Retry in a moment.', 'SUB_LOCKED'); // webhook/status poll will retry
+  try { return await fn(); }
+  finally { if ((await kv.get(key).catch(() => null)) === token) await kv.del(key).catch(() => {}); }
+}
+
 async function activateFromCharge(charge, expected, fallbackLogin) {
   if (!charge || String(charge.status || '').toLowerCase() !== 'succeeded') return false;
   const ref = String(charge.reference || '').trim();
   if (!ref || !/^wb-[A-Za-z0-9-]{8,42}$/i.test(ref)) return false;
   const pending = await kv.get(`wb:tx:${ref}`);
-  if (!pending || pending.login !== fallbackLogin && fallbackLogin) return false;
-  if (!expected || !Number.isFinite(Number(charge.amount)) || Number(charge.amount) !== Number(expected.amount) || String(charge.currency || '').toUpperCase() !== String(expected.currency || '').toUpperCase()) return false;
+  if (!pending || (fallbackLogin && pending.login !== fallbackLogin)) return false;
+  // The price is decided by the server's own table for the cycle we recorded, never by the caller or the stored amount alone.
+  if (!PRICING[pending.cycle] || Number(pending.amount) !== PRICING[pending.cycle] || String(pending.currency || '').toUpperCase() !== 'USD') return false;
+  if (!expected || Number(expected.amount) !== PRICING[pending.cycle] || String(expected.currency || '').toUpperCase() !== 'USD') return false;
+  if (!Number.isFinite(Number(charge.amount)) || Number(charge.amount) !== PRICING[pending.cycle] || String(charge.currency || '').toUpperCase() !== 'USD') return false;
   const returnedCustomerId = charge.customer_id || charge.customer?.id || '';
   if (!returnedCustomerId || !pending.customerId || String(returnedCustomerId) !== String(pending.customerId)) return false;
   const pmd = charge.payment_method_details || charge.payment_method || {};
@@ -965,102 +965,47 @@ async function activateFromCharge(charge, expected, fallbackLogin) {
   if (pending.paymentMethodId && paymentMethodId && String(paymentMethodId) !== String(pending.paymentMethodId)) return false;
   if (!customerId || !paymentMethodId) throw new HttpError(502, 'Payment succeeded but recurring billing details were not returned');
 
-  // Only mark the charge as processed once we know we can activate it, otherwise a retry/webhook would be skipped forever.
-  const first = await kv.set(`wb:txdone:${ref}`, 1, { nx: true, ex: 60 * 60 * 24 * 90 });
-  if (!first) return true;
-  try {
-  const existing = await kv.get(`wb:sub:${pending.login}`);
-  const base = existing && new Date(existing.nextBillingDate).getTime() > Date.now()
-    ? new Date(existing.nextBillingDate) : new Date();
-  if (pending.cycle === 'yearly') base.setUTCFullYear(base.getUTCFullYear() + 1);
-  else base.setUTCMonth(base.getUTCMonth() + 1);
+  return withSubscriptionLock(pending.login, async () => {
+    // Idempotency is recorded only AFTER the subscription is written, and the reference is also stored on the
+    // subscription itself, so a crash mid-activation can never leave a paid charge permanently un-applied
+    // (the old "mark done first" order did) and a replayed webhook can never add time twice.
+    if (await kv.get(`wb:txdone:${ref}`)) return true;
+    const existing = (await kv.get(`wb:sub:${pending.login}`)) || (await kv.get(`ff:sub:${pending.login}`));
+    if (Array.isArray(existing?.appliedRefs) && existing.appliedRefs.includes(ref)) {
+      await kv.set(`wb:txdone:${ref}`, 1, { ex: 60 * 60 * 24 * 400 });
+      return true;
+    }
+    // New time stacks onto whatever is still paid for (including a cancelled pass), otherwise starts now.
+    const now = Date.now();
+    const remainingEnd = subscriptionEndMs(existing);
+    const start = new Date(remainingEnd > now ? remainingEnd : now);
+    const until = addBillingCycle(start, pending.cycle);
 
-  const sub = {
-    plan: 'pro',
-    billingCycle: pending.cycle,
-    status: 'active',
-    nextBillingDate: base.toISOString(),
-    graceUntil: '',
-    amount: Number(charge.amount),
-    currency: String(charge.currency),
-    flwTransactionRef: ref,
-    flwChargeId: String(charge.id || ''),
-    customerEmail: pending.customerEmail || '',
-    customerId,
-    paymentMethodId,
-    autoRenew: true,
-    cardLast4: pmd.card?.last4 || pmd.card?.last_4digits,
-    cardBrand: pmd.card?.network || pmd.card?.type,
-  };
-  await kv.set(`wb:sub:${pending.login}`, sub);
-  await kv.sadd(`wb:subscribers`, pending.login);
-  await kv.set(`wb:cust:${pending.login}`, customerId);
-  return true;
-  } catch (e) {
-    await kv.del(`wb:txdone:${ref}`).catch(() => {}); // let the webhook / status poll retry
-    throw e;
-  }
-}
-
-async function activateCreditCharge(charge, pending, login) {
-  if (!charge || String(charge.status || '').toLowerCase() !== 'succeeded') return false;
-  const ref = String(charge.reference || '').trim();
-  if (!pending || pending.type !== 'credits' || pending.login !== login || pending.reference !== ref) throw new HttpError(409, 'Flutterwave charge does not match a pending WyBuild credit purchase. No credits were granted.', 'CREDIT_PAYMENT_MISMATCH');
-  const pack = CREDIT_PACKS[pending.pack];
-  if (!pack || Number(charge.amount) !== Number(pack.amount) || String(charge.currency || '').toUpperCase() !== pack.currency) throw new HttpError(409, 'Flutterwave amount or currency does not match the selected credit pack. No credits were granted.', 'CREDIT_PAYMENT_MISMATCH');
-  if (String(charge.customer_id || charge.customer?.id || '') !== String(pending.customerId || '')) throw new HttpError(409, 'Flutterwave customer does not match the pending credit purchase. No credits were granted.', 'CREDIT_PAYMENT_MISMATCH');
-  const paymentDetails = charge.payment_method_details || charge.payment_method || {};
-  if (pending.paymentMethodId && paymentDetails.id && String(paymentDetails.id) !== String(pending.paymentMethodId)) throw new HttpError(409, 'Flutterwave payment method does not match the pending credit purchase. No credits were granted.', 'CREDIT_PAYMENT_MISMATCH');
-  const doneKey = `wb:credit-txdone:${ref}`;
-  const first = await kv.set(doneKey, 1, { nx: true, ex: 60 * 60 * 24 * 365 });
-  if (!first) return true;
-  const lockKey = `wb:credits-lock:${login}`;
-  const locked = await kv.set(lockKey, crypto.randomUUID(), { nx: true, ex: 30 });
-  if (!locked) { await kv.del(doneKey).catch(() => {}); throw new HttpError(409, 'Credits are being updated. Flutterwave will retry confirmation shortly.', 'CREDITS_BUSY'); }
-  try {
-    const key = `wb:credits:${login}`;
-    const wallet = (await kv.get(key)) || { balance: 0, createdAt: new Date().toISOString(), processedPurchases: [] };
-    const processed = Array.isArray(wallet.processedPurchases) ? wallet.processedPurchases : [];
-    const alreadyApplied = processed.includes(ref);
-    const next = alreadyApplied ? wallet : { ...wallet, balance: Math.max(0, Number(wallet.balance || 0)) + pack.credits, processedPurchases: [...processed.slice(-999), ref], updatedAt: new Date().toISOString() };
-    // The reference is stored in the same wallet document as the balance, so a retry after a partial write cannot double-credit.
-    await kv.set(key, next);
-    await kv.set(`wb:credit-ledger:${login}:${ref}`, { delta: alreadyApplied ? 0 : pack.credits, reason: 'credit_pack_purchase', pack: pending.pack, amount: pack.amount, currency: pack.currency, reference: ref, alreadyApplied, at: new Date().toISOString() }, { ex: 60 * 60 * 24 * 365 });
-    await kv.set(`wb:credit-purchase:${ref}`, { login, pack: pending.pack, credits: pack.credits, confirmedAt: new Date().toISOString() }, { ex: 60 * 60 * 24 * 365 });
+    const sub = {
+      plan: 'pro',
+      billingCycle: pending.cycle,
+      status: 'active',
+      nextBillingDate: until.toISOString(),
+      graceUntil: '',
+      amount: Number(charge.amount),
+      currency: String(charge.currency).toUpperCase(),
+      flwTransactionRef: ref,
+      flwChargeId: String(charge.id || ''),
+      customerEmail: pending.customerEmail || '',
+      customerId,
+      paymentMethodId,
+      autoRenew: false,
+      cardLast4: pmd.card?.last4 || pmd.card?.last_4digits,
+      cardBrand: pmd.card?.network || pmd.card?.type,
+      activatedAt: existing?.activatedAt || new Date(now).toISOString(),
+      lastPurchaseAt: new Date(now).toISOString(),
+      appliedRefs: [...(Array.isArray(existing?.appliedRefs) ? existing.appliedRefs : []), ref].slice(-APPLIED_REFS_KEPT),
+    };
+    await kv.set(`wb:sub:${pending.login}`, sub);
+    await kv.set(`wb:cust:${pending.login}`, customerId);
+    await kv.set(`wb:txdone:${ref}`, 1, { ex: 60 * 60 * 24 * 400 });
     return true;
-  } catch (e) { await kv.del(doneKey).catch(() => {}); throw e; }
-  finally { await kv.del(lockKey).catch(() => {}); }
-}
-
-async function createCreditCheckout(session, body, base) {
-  const packId = String(body.pack || '');
-  const pack = CREDIT_PACKS[packId];
-  if (!pack) throw new HttpError(400, 'Choose a valid one-time credit pack.');
-  const card = body.card || {};
-  for (const k of ['nonce', 'encrypted_card_number', 'encrypted_expiry_month', 'encrypted_expiry_year', 'encrypted_cvv']) {
-    if (!card[k] || typeof card[k] !== 'string') throw new HttpError(400, `Missing encrypted card field: ${k}`);
-  }
-  if (String(card.nonce).length !== 12) throw new HttpError(400, 'Invalid card encryption nonce');
-  const email = session.email || `${session.login}@users.noreply.github.com`;
-  let customerId = (await kv.get(`wb:cust:${session.login}`)) || '';
-  if (!customerId) {
-    const customer = await flw4('/customers', { method: 'POST', body: JSON.stringify({ email, name: { first: String(session.name || session.login).split(/\s+/)[0].slice(0, 60), last: String(session.name || '').split(/\s+/).slice(1).join(' ').slice(0, 60) || undefined }, meta: { wybuild_login: session.login } }) }, { idempotencyPrefix: `customer-${session.login}` });
-    customerId = customer.data?.id;
-    if (!customerId) throw new HttpError(502, 'Flutterwave did not return a customer id');
-    await kv.set(`wb:cust:${session.login}`, customerId);
-  }
-  const reference = `wbc-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
-  const method = await flw4('/payment-methods', { method: 'POST', body: JSON.stringify({ type: 'card', card: { nonce: card.nonce, encrypted_card_number: card.encrypted_card_number, encrypted_expiry_month: card.encrypted_expiry_month, encrypted_expiry_year: card.encrypted_expiry_year, encrypted_cvv: card.encrypted_cvv } }) }, { idempotencyPrefix: `credit-method-${reference}` });
-  const paymentMethodId = method.data?.id;
-  if (!paymentMethodId) throw new HttpError(502, 'Flutterwave did not return a payment method id');
-  const pending = { type: 'credits', login: session.login, pack: packId, amount: pack.amount, currency: pack.currency, customerId, paymentMethodId, customerEmail: email, reference };
-  await kv.set(`wb:tx:${reference}`, pending, { ex: 60 * 60 * 24 * 3 });
-  const result = await flw4('/charges', { method: 'POST', body: JSON.stringify({ reference, amount: pack.amount, currency: pack.currency, customer_id: customerId, payment_method_id: paymentMethodId, redirect_url: `${base}/api/billing/callback${(/^Bearer\s+/i.test(String(req.headers.authorization || '')) || String(req.headers['x-wybuild-native'] || '') === '1') ? '?native=1' : ''}`,  meta: { wybuild_login: session.login, type: 'credits', pack: packId } }) }, { idempotencyPrefix: `credit-charge-${reference}` });
-  const charge = result.data;
-  if (!charge?.id) throw new HttpError(502, 'Flutterwave did not return a charge id');
-  await kv.set(`wb:charge:${charge.id}`, { login: session.login, reference, type: 'credits' }, { ex: 60 * 60 * 24 * 3 });
-  if (charge.status === 'succeeded') await activateCreditCharge(charge, pending, session.login);
-  return { chargeId: charge.id, reference, status: charge.status, nextAction: charge.next_action || null, redirectUrl: charge.next_action?.redirect_url?.url || charge.redirect_url || null, pack: packId, credits: pack.credits };
+  });
 }
 
 async function reconcileCharge(chargeId, login) {
@@ -1069,8 +1014,7 @@ async function reconcileCharge(chargeId, login) {
   const pending = await kv.get(`wb:tx:${ref}`);
   if (!pending || pending.login !== login) throw new HttpError(403, 'Payment does not belong to this account');
   if (charge.status === 'succeeded') {
-    if (pending.type === 'credits') await activateCreditCharge(charge, pending, login);
-    else await activateFromCharge(charge, pending, login);
+    await activateFromCharge(charge, pending, login);
   }
   return {
     id: charge.id,
@@ -1081,7 +1025,7 @@ async function reconcileCharge(chargeId, login) {
   };
 }
 
-async function createV4Checkout(session, body, base) {
+async function createV4Checkout(session, body, base, native) {
   const cycle = body.cycle;
   if (!PRICING[cycle]) throw new HttpError(400, 'Invalid billing cycle');
   const card = body.card || {};
@@ -1107,7 +1051,7 @@ async function createV4Checkout(session, body, base) {
     await kv.set(`wb:cust:${session.login}`, customerId);
   }
 
-  const reference = `wb-${session.login}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`.replace(/[^A-Za-z0-9-]/g, '').slice(0, 42);
+  const reference = `wb-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
   const paymentMethod = await flw4('/payment-methods', {
     method: 'POST',
     body: JSON.stringify({
@@ -1132,7 +1076,7 @@ async function createV4Checkout(session, body, base) {
     customerId,
     paymentMethodId,
     customerEmail: email,
-  }, { ex: 60 * 60 * 24 * 3 });
+  }, { ex: PENDING_CHARGE_TTL_S });
 
   const charge = await flw4('/charges', {
     method: 'POST',
@@ -1142,14 +1086,14 @@ async function createV4Checkout(session, body, base) {
       currency: 'USD',
       customer_id: customerId,
       payment_method_id: paymentMethodId,
-      redirect_url: `${base}/api/billing/callback${(/^Bearer\s+/i.test(String(req.headers.authorization || '')) || String(req.headers['x-wybuild-native'] || '') === '1') ? '?native=1' : ''}`, 
+      redirect_url: `${base}/api/billing/callback${native ? '?native=1' : ''}`, 
       meta: { wybuild_login: session.login, cycle },
     }),
   }, { idempotencyPrefix: `charge-${reference}` });
 
   const d = charge.data;
   if (!d?.id) throw new HttpError(502, 'Flutterwave did not return a charge id');
-  await kv.set(`wb:charge:${d.id}`, { login: session.login, reference }, { ex: 60 * 60 * 24 * 3 });
+  await kv.set(`wb:charge:${d.id}`, { login: session.login, reference }, { ex: PENDING_CHARGE_TTL_S });
 
   if (d.status === 'succeeded') await activateFromCharge(d, { amount: PRICING[cycle], currency: 'USD' }, session.login);
   return {
@@ -1166,7 +1110,7 @@ function appUrlFromEnv() {
 }
 
 async function renewDueSubscriptions() {
-  // WyBuild uses one-time credits now. Stop legacy scheduled renewals and leave any already-paid access
+  // WyBuild sells one-time passes only. Stop legacy scheduled renewals and leave any already-paid access
   // available only through its original end date/grace period; never create another recurring charge.
   const logins = await kv.smembers('wb:subscribers');
   for (const login of logins || []) {
@@ -1225,40 +1169,28 @@ function mapRun(run, repo, workflowKind = 'twa') {
   };
 }
 
-async function refundIfNeeded(session, repo, run) {
+async function finalizeRun(session, repo, run) {
   const lrepo = String(repo).toLowerCase();
   if ((run.triggering_actor?.login || '').toLowerCase() !== session.login.toLowerCase()) return;
   if (run.status !== 'completed') return;
   // A run WyBuild refused at its authorize step never created a run-bound reservation.
   if (await kv.get(`wb:rejected:${lrepo}:${run.id}`)) return;
-  const buildCreditKey = `wb:build-credit:${lrepo}:${run.id}`;
-  const buildCredit = await kv.get(buildCreditKey);
-  if (buildCredit && buildCredit.status === 'reserved') {
-    if (run.conclusion === 'success') {
-      await kv.set(buildCreditKey, { ...buildCredit, status: 'settled', settledAt: Date.now() }, { ex: 60 * 60 * 24 * 120 });
-    } else {
-      const refundKey = `wb:build-credit-refunded:${lrepo}:${run.id}`;
-      const claim = await kv.set(refundKey, 1, { nx: true, ex: 60 * 60 * 24 * 120 });
-      if (claim) {
-        try {
-          await refundCredits(buildCredit.login || session.login, buildCredit.credits || 3, 'failed_build_credit_refund', { repo: lrepo, runId: String(run.id), conclusion: run.conclusion || 'failed' });
-          await kv.set(buildCreditKey, { ...buildCredit, status: 'refunded', settledAt: Date.now() }, { ex: 60 * 60 * 24 * 120 });
-        } catch (e) {
-          await kv.del(refundKey).catch(() => {});
-          throw e;
-        }
-      }
-    }
+  // Count a successful free build (a set, so repeated polling never counts it twice).
+  const openKey = `wb:freeopen:${session.login}`;
+  const member = `${lrepo}:${run.id}`;
+  if ((await kv.smembers(openKey)).includes(member)) {
+    if (run.conclusion === 'success') await kv.sadd(`wb:freedone:${session.login}`, member);
+    await kv.srem(openKey, member);
   }
   const ik = `wb:inflight:${session.login}`;
-  const released = await kv.set(`wb:release-inflight:${repo}:${run.id}`, 1, { nx: true, ex: 60 * 60 * 24 * 3 });
+  const released = await kv.set(`wb:release-inflight:${lrepo}:${run.id}`, 1, { nx: true, ex: 60 * 60 * 24 * 3 });
   if (released) {
     const inFlight = await kv.decr(ik);
     if (inFlight < 0) await kv.set(ik, 0);
   }
   const month = utcMonth(new Date(run.updated_at || run.created_at));
   const pendingKey = `wb:pending:${session.login}:${month}`;
-  const first = await kv.set(`wb:finalized:${repo}:${run.id}`, 1, { nx: true, ex: 60 * 60 * 24 * 120 });
+  const first = await kv.set(`wb:finalized:${lrepo}:${run.id}`, 1, { nx: true, ex: 60 * 60 * 24 * 120 });
   if (!first) return;
   const pending = await kv.decr(pendingKey);
   if (pending < 0) await kv.set(pendingKey, 0);
@@ -1295,7 +1227,7 @@ function ttlSet(key, value, ms) { if (ttlCache.size > 500) { for (const [k, v] o
 async function listRuns(session, repo) {
   // GitHub accepts up to 100 runs per page; 15 was silently hiding older pipelines.
   const runs = await workflowRuns(session, repo, TWA_WORKFLOW_FILE, 100);
-  await Promise.all(runs.map((r) => refundIfNeeded(session, repo, r).catch(() => {})));
+  await Promise.all(runs.map((r) => finalizeRun(session, repo, r).catch(() => {})));
   return runs;
 }
 
@@ -1806,9 +1738,9 @@ async function keystoresFor(session, repos) {
 /* Build tickets: every dispatch carries a one-time ticket that the workflow's first step redeems at
    /api/build/authorize. A run started by hand from the GitHub Actions tab has no valid ticket and is refused. */
 const ticketHash = (t) => crypto.createHash('sha256').update(String(t)).digest('hex');
-async function issueBuildTicket(session, repo, branch, signMode = 'repo', creditsReserved = 0) {
+async function issueBuildTicket(session, repo, branch, signMode = 'repo', free = false) {
   const ticket = crypto.randomBytes(24).toString('hex');
-  await kv.set(`wb:ticket:${ticketHash(ticket)}`, { login: session.login, repo: String(repo).toLowerCase(), branch, signMode, creditsReserved: Math.max(0, Number(creditsReserved) || 0), at: Date.now() }, { ex: 60 * 60 * 3 });
+  await kv.set(`wb:ticket:${ticketHash(ticket)}`, { login: session.login, repo: String(repo).toLowerCase(), branch, signMode, free, at: Date.now() }, { ex: 60 * 60 * 3 });
   return ticket;
 }
 async function redeemBuildTicket(b) {
@@ -1829,19 +1761,32 @@ async function redeemBuildTicket(b) {
   if (!t || t.repo !== repo) return fail('This build ticket is invalid or expired. Start the build from the WyBuild app.');
   const claimed = await kv.set(`wb:ticket-used:${h}`, `${repo}:${runId}`, { nx: true, ex: 60 * 60 * 24 });
   if (!claimed && (await kv.get(`wb:ticket-used:${h}`)) !== `${repo}:${runId}`) return fail('This build ticket was already used. Start a new build from the WyBuild app.');
+  if (t.free) await kv.sadd(`wb:freeopen:${t.login}`, `${repo}:${runId}`);
   await kv.set(`wb:run:${repo}:${runId}`, t.login, { ex: 60 * 60 * 24 * 120 }).catch(() => {});
-  if (Number(t.creditsReserved) > 0) {
-    await kv.set(`wb:build-credit:${repo}:${runId}`, { login: t.login, credits: Math.max(0, Number(t.creditsReserved) || 0), status: 'reserved', at: Date.now() }, { ex: 60 * 60 * 24 * 120 });
-  }
   return t;
 }
 
 // Reserves concurrent build capacity. Build runs use the connected developer's GitHub Actions quota; no subscription is required.
+// Settle finished free builds the app never polled, so the count is current before a new build.
+async function settleOpenFreeBuilds(session) {
+  const openKey = `wb:freeopen:${session.login}`;
+  await Promise.all((await kv.smembers(openKey)).map(async (member) => {
+    const [repo, runId] = member.split(':');
+    try {
+      await finalizeRun(session, repo, await ghJson(session, `/repos/${repo}/actions/runs/${runId}`));
+    } catch (e) {
+      if (e.status === 404) await kv.srem(openKey, member);
+    }
+  }));
+}
+
 async function reserveBuildSlot(session, repo) {
-  const { plan, usage } = await usageFor(session.login);
+  await settleOpenFreeBuilds(session);
+  const { sub, plan, lifetimeFree, usage } = await usageFor(session.login);
+  const free = !sub && !lifetimeFree;
   const month = utcMonth();
   const pendingKey = `wb:pending:${session.login}:${month}`;
-  // No monthly build cap: the 3-credit build reserve is the usage gate. Keep the
+  // No monthly build cap. Keep the
   // pending counter for dashboard accounting and the concurrency guard below.
   const inflightKey = `wb:inflight:${session.login}`;
   const reposCacheClear = kv.del(`wb:repos:${session.login}`).catch(() => {});
@@ -1854,8 +1799,15 @@ async function reserveBuildSlot(session, repo) {
     await kv.decr(pendingKey);
     throw new HttpError(429, `Concurrent build limit reached (${plan.concurrentLimit}). Wait for a running build to finish.`, 'CONCURRENCY');
   }
+  // Running builds hold a free slot too, so parallel clicks cannot exceed the limit.
+  if (free && usage.freeBuildsUsed + inflight > FREE_BUILD_LIMIT) {
+    await kv.decr(inflightKey);
+    await kv.decr(pendingKey);
+    if (usage.freeBuildsUsed >= FREE_BUILD_LIMIT) throw new HttpError(402, `You have used your ${FREE_BUILD_LIMIT} free builds. Choose a plan to keep building.`, 'LIMIT');
+    throw new HttpError(429, 'Your remaining free builds are already running. Wait for one to finish.', 'CONCURRENCY');
+  }
   await reposCacheClear;
-  return { inflightKey, pendingKey, plan };
+  return { inflightKey, pendingKey, plan, free };
 }
 
 const HEX = /^#[0-9a-fA-F]{6}$/;
@@ -1966,47 +1918,6 @@ function cleanLinkRules(list) {
 }
 
 // Validates the TWA form and returns the JSON handed to the workflow (one input, because GitHub caps dispatch inputs at 25)
-// Server-authoritative build pricing. The client is only a UI: it cannot decide whether a
-// feature is "new" or whether an edit should be billed. The last accepted config is stored
-// server-side per GitHub repository and owner, and native APKs use the same authenticated API.
-const BUILD_BASE_CREDITS = 5;
-const CONFIG_FEATURE_PRICES = {
-  downloads: 2, biometric: 3, sharetarget: 1, reminders: 2, googleauth: 3, push: 3,
-  pulltorefresh: 2, swipeback: 2, shareout: 1, fileaccess: 2, networkstatus: 1,
-  deviceinfo: 1, haptics: 1, deeplinks: 2, localnotifications: 2, playbilling: 3,
-  fullscreen: 2, 'fullscreen-sticky': 2, predictiveBack: 1,
-  enableNotifications: 2, locationDelegation: 2,
-};
-function normalizedConfigForBilling(twa) {
-  return {
-    packageId: String(twa.packageId || ''), versionName: String(twa.versionName || '1.0.0'),
-    nativeFeatures: [...new Set(Array.isArray(twa.nativeFeatures) ? twa.nativeFeatures : [])].sort(),
-    androidPermissions: [...new Set(Array.isArray(twa.androidPermissions) ? twa.androidPermissions : [])].sort(),
-    display: String(twa.display || 'standalone'), predictiveBack: !!twa.predictiveBack,
-    enableNotifications: !!twa.enableNotifications, locationDelegation: !!twa.locationDelegation,
-  };
-}
-function configChangeCharge(previous, current) {
-  const old = previous || null;
-  const added = [];
-  const beforeFeatures = new Set(old?.nativeFeatures || []);
-  for (const id of current.nativeFeatures) if (!beforeFeatures.has(id)) added.push({ id, cost: CONFIG_FEATURE_PRICES[id] || 1, kind: 'native_feature' });
-  const beforePerms = new Set(old?.androidPermissions || []);
-  const permissionPrices = { CAMERA: 2, RECORD_AUDIO: 2, ACCESS_FINE_LOCATION: 2, ACCESS_COARSE_LOCATION: 2, VIBRATE: 1, POST_NOTIFICATIONS: 2, READ_CONTACTS: 2, WRITE_CONTACTS: 2, BLUETOOTH: 2, BLUETOOTH_CONNECT: 2, BLUETOOTH_SCAN: 2, READ_MEDIA_IMAGES: 2, READ_MEDIA_VIDEO: 2, READ_EXTERNAL_STORAGE: 2, WRITE_EXTERNAL_STORAGE: 2 };
-  for (const id of current.androidPermissions) if (!beforePerms.has(id)) added.push({ id: `permission:${id}`, cost: permissionPrices[id] || 1, kind: 'android_permission' });
-  for (const key of ['enableNotifications', 'locationDelegation', 'predictiveBack']) {
-    if (current[key] && !old?.[key]) added.push({ id: key, cost: CONFIG_FEATURE_PRICES[key] || 1, kind: 'native_capability' });
-  }
-  if (current.display !== 'standalone' && current.display !== (old?.display || 'standalone')) {
-    added.push({ id: current.display, cost: CONFIG_FEATURE_PRICES[current.display] || 2, kind: 'display_mode' });
-  }
-  const identity = [];
-  // Initial configuration is not an edit. Subsequent package/version changes are priced server-side.
-  if (old && current.packageId && old.packageId && current.packageId !== old.packageId) identity.push({ id: 'package_id_edit', cost: 2, kind: 'package_id' });
-  if (old && current.versionName && old.versionName && current.versionName !== old.versionName) identity.push({ id: 'version_edit', cost: 2, kind: 'version' });
-  return { changes: [...added, ...identity], total: [...added, ...identity].reduce((n, x) => n + x.cost, 0) };
-}
-
 function cleanTwaConfig(c = {}) {
   const out = { webUrl: cleanHttps(c.webUrl, 'Web app URL', true) };
   const host = new URL(out.webUrl).hostname.replace(/^www\./, '').toLowerCase();
@@ -2718,7 +2629,7 @@ async function route(req, res, path, query) {
           } else {
             if (String(charge.status || '').toLowerCase() === 'succeeded') {
               const pending = await kv.get(`wb:tx:${ref}`);
-              if (pending) { if (pending.type === 'credits') await activateCreditCharge(charge, pending, pending.login); else await activateFromCharge(charge, pending, pending.login); }
+              if (pending) await activateFromCharge(charge, pending, pending.login);
             } else {
               console.info('WyBuild subscription charge is not succeeded yet', ref, String(charge.status || ''));
             }
@@ -2744,24 +2655,20 @@ async function route(req, res, path, query) {
         const login = (await kv.get(`wb:charge:${chargeId}`))?.login;
         if (login) {
           const state = await reconcileCharge(String(chargeId), login);
-          const owner = await kv.get(`wb:charge:${chargeId}`);
-          result = state.status === 'succeeded' ? (owner?.type === 'credits' ? 'credits-success' : 'success') : state.status === 'pending' ? 'pending' : 'failed';
+          result = state.status === 'succeeded' ? 'success' : state.status === 'pending' ? 'pending' : 'failed';
         }
       } else if (ref) {
         const pending = await kv.get(`wb:tx:${ref}`);
         if (pending) {
-          if (pending.type === 'credits') {
-            const purchased = await kv.get(`wb:credit-purchase:${String(ref)}`);
-            result = purchased ? 'credits-success' : 'pending';
-          } else { const sub = await getSubscription(pending.login); result = sub ? 'success' : 'pending'; }
+          // Only report success when THIS payment was applied, not merely because the account is Pro for another reason.
+          const sub = await getSubscription(pending.login);
+          result = sub && (sub.flwTransactionRef === ref || (sub.appliedRefs || []).includes(ref)) ? 'success' : 'pending';
         }
       }
     } catch {
       result = 'failed';
     }
-    if (String(query.native || '') === '1') { const status = result === 'credits-success' ? 'credits-success' : result; return redirect(res, `wybuild://billing?status=${encodeURIComponent(status)}&ref=${encodeURIComponent(String(ref || chargeId || '').slice(0, 160))}`); }
-    if (result === 'credits-success') return redirect(res, `${appUrl(req)}/?credits=success`);
-    if (result === 'pending' && ref && (await kv.get(`wb:tx:${ref}`))?.type === 'credits') return redirect(res, `${appUrl(req)}/?credits=pending`);
+    if (String(query.native || '') === '1') { const status = result; return redirect(res, `wybuild://billing?status=${encodeURIComponent(status)}&ref=${encodeURIComponent(String(ref || chargeId || '').slice(0, 160))}`); }
     return redirect(res, `${appUrl(req)}/?billing=${result}`);
   }
 
@@ -2949,77 +2856,22 @@ async function route(req, res, path, query) {
     return send(res, 200, { ok: true });
   }
 
-  if (path === 'credits/balance' && m === 'GET') {
-    return send(res, 200, { wallet: await creditsFor(session.login), packs: CREDIT_PACKS, currency: 'USD', engine: 'WyBuild Deterministic Automation Engine v1', freeForever: isLifetimeFree(session.login) });
-  }
-
-  if (path === 'credits/action' && post) {
-    const b = bodyOf(req);
-    const action = String(b.action || '');
-    const operationId = String(b.operationId || '');
-    const prices = {
-      package_id_edit: 2,
-      version_edit: 2,
-      fullscreen: 2,
-      'fullscreen-sticky': 2,
-      pulltorefresh: 2,
-      swipeback: 2,
-      predictive_back: 1,
-      vibration: 1,
-      biometric: 3,
-      playbilling: 3,
-      reminders: 2,
-      push: 3,
-      googleauth: 3,
-      sharetarget: 1,
-      orientation: 1,
-      statusbar: 1,
-      native_downloads: 2,
-      native_camera: 2,
-      native_location: 2,
-    };
-    if (!Object.prototype.hasOwnProperty.call(prices, action)) throw new HttpError(400, 'Unknown paid action.', 'INVALID_CREDIT_ACTION');
-    if (!/^[a-zA-Z0-9_-]{12,100}$/.test(operationId)) throw new HttpError(400, 'A valid action operation ID is required.', 'INVALID_OPERATION_ID');
-    if (isLifetimeFree(session.login)) return send(res, 200, { ok: true, charged: 0, balance: FREE_FOREVER_BALANCE, freeForever: true });
-    const doneKey = `wb:credit-action:${session.login}:${operationId}`;
-    const previous = await kv.get(doneKey);
-    if (previous) return send(res, 200, { ok: true, charged: 0, balance: (await creditsFor(session.login)).balance, duplicate: true });
-    const claimKey = `${doneKey}:claim`;
-    const claimed = await kv.set(claimKey, '1', { nx: true, ex: 60 });
-    if (!claimed) {
-      const completed = await kv.get(doneKey);
-      if (completed) return send(res, 200, { ok: true, charged: 0, balance: (await creditsFor(session.login)).balance, duplicate: true });
-      throw new HttpError(409, 'This credit action is already being processed. Retry shortly.', 'CREDITS_BUSY');
-    }
-    const cost = prices[action];
-    try {
-      const balance = await creditsFor(session.login);
-      if (balance.balance < cost) throw new HttpError(402, `This action costs ${cost} credits; your balance is ${balance.balance}. Buy a one-time credit pack to continue.`, 'INSUFFICIENT_CREDITS', { details: { balance: balance.balance, required: cost, action } });
-      const updated = await debitCredits(session.login, cost, 'paid_native_action', { action, operationId });
-      await kv.set(doneKey, { action, cost, at: new Date().toISOString() }, { ex: 60 * 60 * 24 * 365 });
-      return send(res, 200, { ok: true, charged: cost, balance: updated });
-    } catch (e) {
-      await kv.del(claimKey).catch(() => {});
-      throw e;
-    }
-  }
-
   if (path === 'automation/diagnose' && post) {
     const b = bodyOf(req);
     const r = await wybuildDiagnose(session, checkRepo(b.repo), String(b.runId || ''));
-    return send(res, 200, isLifetimeFree(session.login) ? { ...r, creditsCharged: 0, creditsRemaining: FREE_FOREVER_BALANCE, freeForever: true } : r);
+    return send(res, 200, r);
   }
 
   if (path === 'automation/fix' && post) {
     const b = bodyOf(req);
     const r = await wybuildFix(session, checkRepo(b.repo), String(b.runId || ''), String(b.branch || ''));
-    return send(res, 200, isLifetimeFree(session.login) ? { ...r, creditsCharged: 0, creditsRemaining: FREE_FOREVER_BALANCE, freeForever: true } : r);
+    return send(res, 200, r);
   }
 
   if (path === 'automation/integrate-api' && post) {
     const b = bodyOf(req);
     const r = await wybuildIntegrateApi(session, checkRepo(b.repo), String(b.branch || ''), String(b.integrationId || ''), String(b.goal || ''), b.shell === 'twa' ? 'twa' : 'standalone');
-    return send(res, 200, isLifetimeFree(session.login) ? { ...r, creditsCharged: 0, creditsRemaining: FREE_FOREVER_BALANCE, freeForever: true } : r);
+    return send(res, 200, r);
   }
 
   if (path === 'billing/config' && m === 'GET') {
@@ -3028,11 +2880,11 @@ async function route(req, res, path, query) {
 
   if (path === 'billing/checkout' && post) {
     const checkoutBody = bodyOf(req);
-    if (checkoutBody.pack) return send(res, 200, await createCreditCheckout(session, checkoutBody, appUrl(req)));
+    const native = /^Bearer\s+/i.test(String(req.headers.authorization || '')) || String(req.headers['x-wybuild-native'] || '') === '1';
     if (isLifetimeFree(session.login)) {
       throw new HttpError(403, 'This GitHub account has WyBuild Free Forever access and does not need subscription billing.', 'FREE_FOREVER');
     }
-    throw new HttpError(410, 'Recurring subscriptions have been retired. Choose a one-time credit pack instead.', 'SUBSCRIPTIONS_RETIRED');
+    return send(res, 200, await createV4Checkout(session, checkoutBody, appUrl(req), native));
   }
 
   if (path === 'billing/authorize' && post) {
@@ -3058,7 +2910,7 @@ async function route(req, res, path, query) {
     const d = result.data;
     if (d?.status === 'succeeded') {
       const pending = await kv.get(`wb:tx:${owner.reference}`);
-      if (pending) { if (pending.type === 'credits') await activateCreditCharge(d, pending, session.login); else await activateFromCharge(d, pending, session.login); }
+      if (pending) await activateFromCharge(d, pending, session.login);
     }
     return send(res, 200, {
       chargeId: d?.id || chargeId,
@@ -3076,22 +2928,24 @@ async function route(req, res, path, query) {
   }
 
   if (path === 'billing/cancel' && post) {
-    const sub = await kv.get(`wb:sub:${session.login}`);
-    if (!sub || sub.plan !== 'pro') throw new HttpError(404, 'No active subscription');
-    const existingGrace = new Date(sub.graceUntil || 0).getTime();
-    const activeUntil = sub.status === 'cancelled' && existingGrace > Date.now()
-      ? new Date(existingGrace)
-      : new Date(Date.now() + CANCELLATION_GRACE_MS);
-    const cancelled = {
-      ...sub,
-      status: 'cancelled',
-      autoRenew: false,
-      cancelledAt: sub.cancelledAt || new Date().toISOString(),
-      graceUntil: activeUntil.toISOString(),
-    };
-    await kv.set(`wb:sub:${session.login}`, cancelled);
-    await kv.srem('wb:subscribers', session.login);
-    return send(res, 200, { ok: true, activeUntil: cancelled.graceUntil, status: 'cancelled' });
+    // Passes never auto-renew, so cancelling only records intent. It must neither extend access (the old
+    // flat 5-day "grace" gave a $0.50 daily pass five days) nor cut it short: Pro ends at the paid-through date.
+    const result = await withSubscriptionLock(session.login, async () => {
+      const sub = await kv.get(`wb:sub:${session.login}`);
+      const end = subscriptionEndMs(sub);
+      if (!sub || sub.plan !== 'pro' || end <= Date.now()) throw new HttpError(404, 'No active subscription');
+      const cancelled = {
+        ...sub,
+        status: 'cancelled',
+        autoRenew: false,
+        cancelledAt: sub.cancelledAt || new Date().toISOString(),
+        graceUntil: new Date(end).toISOString(),
+      };
+      await kv.set(`wb:sub:${session.login}`, cancelled);
+      await kv.srem('wb:subscribers', session.login);
+      return cancelled;
+    });
+    return send(res, 200, { ok: true, activeUntil: result.graceUntil, status: 'cancelled' });
   }
 
   if (path === 'me' && m === 'GET') {
@@ -3106,7 +2960,7 @@ async function route(req, res, path, query) {
       const now = new Date();
       usage = { monthlyBuildsUsed: 0, monthlyLimit: isLifetimeFree(session.login) ? PLANS.lifetimeFree.monthlyLimit : PLANS.free.monthlyLimit, concurrentLimit: isLifetimeFree(session.login) ? PLANS.lifetimeFree.concurrentLimit : PLANS.free.concurrentLimit, resetsAt: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)).toISOString() };
     }
-    return send(res, 200, { user: { login: session.login, name: session.name, avatar: session.avatar, email: session.email }, subscription: sub, usage, lifetimeFree: isLifetimeFree(session.login), pricing: PRICING, pricingNgn: PRICING_NGN, defaultKeystore: !!defaultKeystore(), defaultKeystoreProblem: defaultKeystoreState().problem || undefined, signerProblem: defaultKeystoreState().state === 'ok' ? (signerState().problem || undefined) : undefined });
+    return send(res, 200, { user: { login: session.login, name: session.name, avatar: session.avatar, email: session.email }, subscription: publicSubscription(sub), usage, lifetimeFree: isLifetimeFree(session.login), pricing: PRICING, pricingNgn: PRICING_NGN, defaultKeystore: !!defaultKeystore(), defaultKeystoreProblem: defaultKeystoreState().problem || undefined, signerProblem: defaultKeystoreState().state === 'ok' ? (signerState().problem || undefined) : undefined });
   }
 
   if (path === 'repos' && m === 'GET') {
@@ -3283,71 +3137,7 @@ async function route(req, res, path, query) {
   }
 
   if (path === 'build' && post) {
-    throw new HttpError(410, 'Standalone Flutter/Gradle builds have been removed. Use Web → Android.', 'WEB_ONLY');
-  /* legacy Flutter build code intentionally unreachable */
-  if (false) {
-    const b = bodyOf(req);
-    const repo = checkRepo(b.repo);
-    const branch = String(b.branch || '').slice(0, 200);
-    const c = b.config || {};
-    if (!branch) throw new HttpError(400, 'Branch is required');
-    if (!['apk', 'appbundle', 'split-per-abi'].includes(c.target)) throw new HttpError(400, 'Invalid target');
-    if (!['debug', 'profile', 'release'].includes(c.mode)) throw new HttpError(400, 'Invalid mode');
-    const flutterVersion = String(c.flutterVersion || 'stable');
-    if (!/^(stable|beta|\d+\.\d+\.\d+)$/.test(flutterVersion)) throw new HttpError(400, 'Flutter version must be stable, beta, or like 3.29.0');
-
-    const wf = await gh(session, `/repos/${repo}/contents/${WORKFLOW_PATH}?ref=${encodeURIComponent(branch)}`);
-    if (wf.status === 404) throw new HttpError(409, `The WyBuild workflow (${WORKFLOW_PATH}) is not on branch "${branch}" of ${repo}.`, 'NO_WORKFLOW', { hint: 'Reconnect the project to install the workflow, or commit it to that branch.' });
-    {
-      const wfText = Buffer.from(((await wf.json().catch(() => ({}))).content || ''), 'base64').toString('utf8');
-      const have = Number((/wybuild-workflow-version:\s*(\d+)/.exec(wfText) || [])[1] || 0);
-      if (have < TWA_WORKFLOW_VERSION) throw new HttpError(409, `The WyBuild workflow in ${repo} is outdated (v${have}, current v${TWA_WORKFLOW_VERSION}).`, 'WORKFLOW_OUTDATED', { hint: 'WyBuild reinstalls it automatically; if you see this, press Build again.' });
-    }
-
-    // Every build first makes sure the repo has the keystore secrets (own key, or a copy of the Vercel default).
-    // Release builds are then signed. A failure to install is only tolerated for debug/profile builds, or when
-    // no key exists anywhere (release then builds unsigned as before); any other failure is shown, never hidden.
-    let useKs = false;
-    try {
-      await ensureSigning(session, repo);
-      useKs = !!c.useKeystore || c.mode === 'release';
-    } catch (e) {
-      if (c.useKeystore || (c.mode === 'release' && e.code !== 'NO_KEYSTORE')) throw e;
-    }
-
-    const reservation = await reserveBuildSlot(session, repo);
-    const inflightKey = reservation.inflightKey;
-
-    const defines = (Array.isArray(c.dartDefines) ? c.dartDefines : [])
-      .filter((d) => d && /^[A-Za-z_][A-Za-z0-9_]*$/.test(d.key || ''))
-      .map((d) => `${d.key}=${String(d.value ?? '')}`);
-    const r = await gh(session, `/repos/${repo}/actions/workflows/${WORKFLOW_FILE}/dispatches`, {
-      method: 'POST',
-      body: JSON.stringify({
-        ref: branch,
-        inputs: {
-          build_target: c.target,
-          build_mode: c.mode,
-          flutter_version: flutterVersion,
-          dart_defines: JSON.stringify(defines),
-          obfuscate: String(!!c.obfuscate),
-          split_debug_info: String(!!c.splitDebugInfo),
-          run_tests: String(!!c.runTests),
-          custom_args: String(c.customArgs || '').slice(0, 500),
-          use_keystore: String(useKs),
-          timeout_minutes: String((await usageFor(session.login)).plan.monthlyLimit >= 9999 ? 60 : 15),
-        },
-      }),
-    });
-    if (r.status !== 204) {
-      await kv.decr(inflightKey);
-      const e = await r.json().catch(() => ({}));
-      const d = describeGithubFailure(r, e, `starting the build on branch ${branch}`, `POST /repos/${repo}/actions/workflows/<workflow>/dispatches`);
-      throw new HttpError(d.http === 404 ? 409 : d.http, d.code === 'GITHUB_NOT_FOUND' ? `GitHub cannot find the workflow on branch "${branch}" of ${repo} (404).` : d.message, d.code === 'GITHUB_NOT_FOUND' ? 'WORKFLOW_NOT_DISPATCHABLE' : d.code, { hint: d.code === 'GITHUB_NOT_FOUND' ? 'The workflow file must exist on that exact branch and contain "on: workflow_dispatch". Reinstall the workflow for that branch, make sure Actions is enabled in the repo settings, then retry.' : d.hint, details: d.details });
-    }
-    return send(res, 200, { ok: true });
-  }
-
+    throw new HttpError(410, 'The standalone Flutter/Gradle workflow has been removed. Use Web → Android.', 'WEB_ONLY');
   }
 
   if (path === 'twa/inspect' && post) {
@@ -3426,61 +3216,26 @@ async function route(req, res, path, query) {
     const signMode = signingRes.value;
     let compatReport;
     try { compatReport = await analyzeRepoCompatibility(session, repo, branch); }
-    catch (e) { throw new HttpError(502, 'WyBuild could not finish the native compatibility scan, so no credits were reserved.', 'COMPAT_SCAN_FAILED', { hint: 'Retry the build. If this persists, check GitHub repository access and try again.' }); }
+    catch (e) { throw new HttpError(502, 'WyBuild could not finish the native compatibility scan, so no build was started.', 'COMPAT_SCAN_FAILED', { hint: 'Retry the build. If this persists, check GitHub repository access and try again.' }); }
     const compatCfg = twa;
     const findings = compatReport.findings || [];
     const unmitigated = twa.shell === 'twa' ? [] : findings.filter(f => f.level === 'blocking' && !(f.id === 'same-origin-api' && compatCfg.apiBaseUrl) && !(f.id === 'oauth-popup' && ['bearer-handoff','custom-tab'].includes(compatCfg.authMode)));
-    if (unmitigated.length && compatCfg.compatibilityAcknowledged !== true) throw new HttpError(409, `Native compatibility check found ${unmitigated.length} blocking issue(s). No credits were reserved.`, 'NATIVE_COMPAT_BLOCKED', { hint: 'Fix the listed issue(s), configure the backend/sign-in settings, or select “I understand, build anyway” to acknowledge the risk.', details: { report: compatReport, blockers: unmitigated.slice(0, 20) } });
+    if (unmitigated.length && compatCfg.compatibilityAcknowledged !== true) throw new HttpError(409, `Native compatibility check found ${unmitigated.length} blocking issue(s). No build was started.`, 'NATIVE_COMPAT_BLOCKED', { hint: 'Fix the listed issue(s), configure the backend/sign-in settings, or select “I understand, build anyway” to acknowledge the risk.', details: { report: compatReport, blockers: unmitigated.slice(0, 20) } });
     if (compatCfg.compatibilityAcknowledged === true) await kv.set(`wb:compat-ack:${session.login}:${repo}:${Date.now()}`, { login: session.login, repo, at: Date.now(), status: compatReport.summary?.status, findings: findings.length, acknowledged: true }, { ex: 365 * 24 * 3600 });
     await saddDone;
     mark('repo_checks');
     // Nothing has been charged yet, so stop cleanly instead of running into the platform timeout.
     if (Date.now() - t0 > 35000) throw tooSlow('WyBuild stopped before starting because GitHub or storage was responding slowly. Nothing was charged and no build was started.');
 
-    const BUILD_CREDITS = BUILD_BASE_CREDITS;
-    const billingConfigKey = `wb:build-config:${session.login}:${repo.toLowerCase()}`;
-    const configLockKey = `wb:build-config-lock:${session.login}:${repo.toLowerCase()}`;
-    const configLockToken = crypto.randomUUID();
-    const configLock = await kv.set(configLockKey, configLockToken, { nx: true, ex: 120 });
-    if (!configLock) throw new HttpError(409, 'Another build is preparing a credit reservation for this repository. Wait a few seconds and retry.', 'BUILD_BILLING_BUSY');
-    const releaseConfigLock = async () => {
-      try { if ((await kv.get(configLockKey)) === configLockToken) await kv.del(configLockKey); } catch {}
-    };
-    let previousBillingConfig;
-    let currentBillingConfig;
-    let configPricing;
-    let totalReserved;
-    try {
-      previousBillingConfig = await kv.get(billingConfigKey);
-      currentBillingConfig = normalizedConfigForBilling(twa);
-      configPricing = configChangeCharge(previousBillingConfig, currentBillingConfig);
-      totalReserved = BUILD_CREDITS + configPricing.total;
-    } catch (e) { await releaseConfigLock(); throw e; }
-    // One server-side reservation covers the build plus only newly introduced features/permissions
-    // and actual identity edits. This applies identically to browser and standalone WyBuild APK.
-    try {
-      await debitCredits(session.login, totalReserved, 'build_reserved', {
-        repo, branch, output, buildCredits: BUILD_CREDITS,
-        configCredits: configPricing.total, configChanges: configPricing.changes,
-        previousConfigExists: !!previousBillingConfig,
-      });
-    } catch (e) { await releaseConfigLock(); throw e; }
     let reservation;
     let wbTicket;
     try {
       reservation = await reserveBuildSlot(session, repo);
-      wbTicket = await issueBuildTicket(session, repo, branch, signMode, BUILD_CREDITS);
+      wbTicket = await issueBuildTicket(session, repo, branch, signMode, reservation.free);
       mark('reserved');
       // Dispatch needs a few seconds; past this point the platform would kill the request mid-flight.
-      if (Date.now() - t0 > 48000) throw tooSlow('WyBuild stopped before starting the build because storage was responding slowly. Your credits were refunded and no build was started.');
-      // Write the candidate baseline before dispatch while the per-repository billing lock is held.
-      // If GitHub rejects the dispatch, the catch paths restore the previous baseline.
-      await kv.set(billingConfigKey, { ...currentBillingConfig, updatedAt: new Date().toISOString(), updatedBy: session.login, pendingDispatch: true }, { ex: 60 * 60 * 24 * 365 * 5 });
+      if (Date.now() - t0 > 48000) throw tooSlow('WyBuild stopped before starting the build because storage was responding slowly. No build was started.');
     } catch (e) {
-      if (previousBillingConfig) await kv.set(billingConfigKey, previousBillingConfig, { ex: 60 * 60 * 24 * 365 * 5 }).catch(() => {});
-      else await kv.del(billingConfigKey).catch(() => {});
-      await refundCredits(session.login, totalReserved, 'build_dispatch_setup_refund', { repo, branch, configCredits: configPricing.total }).catch(() => {});
-      await releaseConfigLock();
       if (reservation) {
         await kv.decr(reservation.inflightKey).catch(() => {});
         await kv.decr(reservation.pendingKey).catch(() => {});
@@ -3510,31 +3265,19 @@ async function route(req, res, path, query) {
       await kv.del(`wb:ticket:${ticketHash(wbTicket)}`).catch(() => {});
       await kv.decr(inflightKey).catch(() => {});
       await kv.decr(reservation.pendingKey).catch(() => {});
-      await refundCredits(session.login, totalReserved, 'build_dispatch_error_refund', { repo, branch, configCredits: configPricing.total }).catch(() => {});
-      if (previousBillingConfig) await kv.set(billingConfigKey, previousBillingConfig, { ex: 60 * 60 * 24 * 365 * 5 }).catch(() => {});
-      else await kv.del(billingConfigKey).catch(() => {});
-      await releaseConfigLock();
       throw e;
     }
     if (r.status !== 204) {
       await kv.del(`wb:ticket:${ticketHash(wbTicket)}`).catch(() => {});
       await kv.decr(inflightKey).catch(() => {});
       await kv.decr(reservation.pendingKey).catch(() => {});
-      await refundCredits(session.login, totalReserved, 'build_dispatch_failed_refund', { repo, branch, configCredits: configPricing.total }).catch(() => {});
-      if (previousBillingConfig) await kv.set(billingConfigKey, previousBillingConfig, { ex: 60 * 60 * 24 * 365 * 5 }).catch(() => {});
-      else await kv.del(billingConfigKey).catch(() => {});
-      await releaseConfigLock();
       const e = await r.json().catch(() => ({}));
       const d = describeGithubFailure(r, e, `starting the build on branch ${branch}`, `POST /repos/${repo}/actions/workflows/<workflow>/dispatches`);
       throw new HttpError(d.http === 404 ? 409 : d.http, d.code === 'GITHUB_NOT_FOUND' ? `GitHub cannot find the workflow on branch "${branch}" of ${repo} (404).` : d.message, d.code === 'GITHUB_NOT_FOUND' ? 'WORKFLOW_NOT_DISPATCHABLE' : d.code, { hint: d.code === 'GITHUB_NOT_FOUND' ? 'The workflow file must exist on that exact branch and contain "on: workflow_dispatch". Reinstall the workflow for that branch, make sure Actions is enabled in the repo settings, then retry.' : d.hint, details: d.details });
     }
-    // Dispatch was accepted: finalize the server-owned billing baseline so retrying the same
-    // settings will not charge the same feature again. Never trust client-provided paid flags.
-    await kv.set(billingConfigKey, { ...currentBillingConfig, updatedAt: new Date().toISOString(), updatedBy: session.login }, { ex: 60 * 60 * 24 * 365 * 5 }).catch((e) => console.error('[twa-build] billing baseline finalization failed; pending baseline remains authoritative', String(e?.message || e)));
-    await releaseConfigLock();
     mark('dispatched');
-    console.log('[twa-build] timings ms', JSON.stringify({ ...marks, configCredits: configPricing.total, total: Date.now() - t0 }));
-    return send(res, 200, { ok: true, credits: { build: BUILD_CREDITS, configuration: configPricing.total, changes: configPricing.changes } });
+    console.log('[twa-build] timings ms', JSON.stringify({ ...marks, total: Date.now() - t0 }));
+    return send(res, 200, { ok: true });
   }
 
   if (path === 'runs' && m === 'GET') {
