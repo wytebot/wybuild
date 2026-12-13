@@ -67,16 +67,6 @@
         };
         var file = data.files && data.files[0];
         if (file) {
-          // navigator.share({files}) must open the Android share sheet, not silently save into Downloads.
-          if (N.files && N.files.writeCache) {
-            var shareName = safeName(file.name, 'shared-file');
-            return toBase64(file).then(function (b64) { return N.files.writeCache('wybuild-share/' + shareName, b64); }).then(function (saved) {
-              if (failed(saved)) throw new Error(saved.error);
-              var uri = saved && (saved.uri || saved.path);
-              if (!uri) throw new Error('Could not prepare the file to share');
-              return N.share(data.title || shareName, data.text || '', uri);
-            }).then(done);
-          }
           return saveBlob(file, safeName(file.name, 'shared-file')).then(done);
         }
         if (!data.title && !data.text && !data.url) return Promise.reject(new TypeError('Nothing to share'));
