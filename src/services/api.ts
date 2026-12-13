@@ -244,6 +244,15 @@ export const api = {
     const r = await request<{ ok: true; accessToken: string; user: AuthUser }>('auth/native/exchange', { method: 'POST', body: JSON.stringify({ code, verifier }), headers: { 'Content-Type': 'application/json' } });
     await saveNativeToken(r.accessToken); return r;
   },
+  /** Fallback to the custom-scheme return: asks the server whether the browser finished GitHub sign-in for this PKCE verifier. */
+  pollNativeLogin: async (verifier: string) => {
+    const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), 15_000);
+    try {
+      const r = await request<{ ok: true; pending?: boolean; accessToken?: string; user?: AuthUser }>('auth/native/poll', { method: 'POST', body: JSON.stringify({ verifier }), headers: { 'Content-Type': 'application/json' }, signal: ctl.signal });
+      if (r.accessToken) await saveNativeToken(r.accessToken);
+      return r;
+    } finally { clearTimeout(timer); }
+  },
   logout: async () => { try { await post<{ ok: true }>('auth/logout', {}); } finally { if (isNative()) await clearNativeToken(); } return { ok: true as const }; },
   loginWithToken: async (token: string) => {
     if (isNative()) {
