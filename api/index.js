@@ -55,6 +55,24 @@ const TAG_RE = /^[A-Za-z0-9][A-Za-z0-9._\/-]{0,99}$/;
 const safeAssetName = (n) => String(n).split('/').pop().replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 120);
 const fmtBytes = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
 
+
+// GitHub answers /artifacts/:id/zip with a 302 to storage when it can serve the file. Anything else must be
+// reported for what it really is: 401 = the saved GitHub login is dead (NOT an expired artifact), 403/404 = no
+// access or the artifact/run is gone, 410 = expired, 5xx = GitHub trouble.
+async function artifactRedirectOrThrow(session, repo, artifactId, r) {
+  const loc = r.headers.get('location');
+  if (loc) return loc;
+  const text = await r.text().catch(() => '');
+  let data = {}; try { data = text ? JSON.parse(text) : {}; } catch { data = { message: text.slice(0, 300) }; }
+  if (r.status === 401 || r.status === 403) {
+    const d = describeGithubFailure(r, data, 'downloading the build artifact', `GET /repos/${repo}/actions/artifacts/${artifactId}/zip`);
+    throw new HttpError(d.http, d.message, d.code, { hint: d.hint, details: d.details });
+  }
+  if (r.status === 404 || r.status === 410) throw new HttpError(404, `GitHub says artifact ${artifactId} in ${repo} no longer exists (HTTP ${r.status}).`, 'ARTIFACT_GONE', { hint: 'Artifacts expire after the repository retention period (default 90 days) or when the run is deleted. Rebuild to get a fresh one.' });
+  const d = describeGithubFailure(r, data, 'downloading the build artifact', `GET /repos/${repo}/actions/artifacts/${artifactId}/zip`);
+  throw new HttpError(d.http, d.message, d.code, { hint: d.hint, details: d.details });
+}
+
 async function loadArtifactZip(session, repo, artifactId) {
   if (!/^\d+$/.test(String(artifactId || ''))) throw new HttpError(400, 'Invalid artifact id', 'BAD_ARTIFACT');
   const sref = await signedArtifactRef(artifactId);
@@ -76,8 +94,7 @@ async function loadArtifactZip(session, repo, artifactId) {
   if (meta.expired) throw new HttpError(410, 'This build artifact has expired on GitHub.', 'ARTIFACT_GONE', { hint: 'Run the build again; artifacts are kept for the repository retention period (90 days by default), signed builds for 14 days.' });
   if (meta.size_in_bytes > MAX_ARTIFACT_BYTES) throw new HttpError(413, `This artifact is ${fmtBytes(meta.size_in_bytes)}, above the ${fmtBytes(MAX_ARTIFACT_BYTES)} limit WyBuild can process.`, 'ARTIFACT_TOO_LARGE');
   if (!r) r = await gh(session, `/repos/${repo}/actions/artifacts/${artifactId}/zip`, { redirect: 'manual' });
-  const loc = r.headers.get('location');
-  if (!loc) throw new HttpError(404, `GitHub has no downloadable artifact ${artifactId} in ${repo} (HTTP ${r.status}).`, 'ARTIFACT_GONE', { hint: 'Run the build again.' });
+  const loc = await artifactRedirectOrThrow(session, repo, artifactId, r);
   const dl = await fetch(loc); // pre-signed storage URL: must NOT carry the GitHub token
   if (!dl.ok) throw new HttpError(502, `Downloading the artifact from GitHub storage failed (HTTP ${dl.status}).`, 'ARTIFACT_DOWNLOAD');
   let zip;
@@ -3442,8 +3459,7 @@ async function route(req, res, path, query) {
       filename = `wybuild-artifact-${query.id}.zip`;
     } else {
       const r = await gh(session, `/repos/${repo}/actions/artifacts/${query.id}/zip`, { redirect: 'manual' });
-      loc = r.headers.get('location');
-      if (!loc) throw new HttpError(404, `GitHub has no downloadable artifact ${query.id} in ${repo} (HTTP ${r.status}).`, 'ARTIFACT_GONE', { hint: 'Artifacts expire after the repository retention period (default 90 days) or when the run is deleted. Rebuild to get a fresh one.' });
+      loc = await artifactRedirectOrThrow(session, repo, query.id, r);
       filename = `wybuild-${repo.replace('/', '-')}-artifact-${query.id}.zip`;
     }
     if (wantLink) {
