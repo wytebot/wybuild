@@ -5,7 +5,7 @@ import { useApp } from '../../context/AppContext';
 import { TerminalViewer } from './TerminalViewer';
 import { TwaBuildPanel } from '../twa/TwaBuildPanel';
 import { setReleaseHandoff } from '../../services/releaseHandoff';
-import { saveNativeFile, classifyArtifact } from '../../services/nativeFiles';
+import { watchNativeDownload, saveNativeFile, classifyArtifact } from '../../services/nativeFiles';
 import type { BuildArtifact } from '../../types';
 import {
   CheckCircle2,
@@ -78,9 +78,11 @@ export const BuildsView: React.FC = () => {
       try {
         const linkUrl = proxyUrl + (proxyUrl.includes('?') ? '&' : '?') + 'mode=link';
         const r = await fetch(linkUrl, { credentials: nativeBuild ? 'omit' : 'include', headers: await authHeaders(), cache: 'no-store', signal: ctrl.signal });
-        if (r.status === 401 || r.status === 403) throw new Error('Your WyBuild session expired or lacks access. Sign in again and retry.');
         const data = await r.json().catch(() => ({} as any));
-        if (!r.ok) throw new Error(data?.error || `Artifact download failed (HTTP ${r.status}).`);
+        if (!r.ok) {
+          const base = data?.error || `Artifact download failed (HTTP ${r.status}).`;
+          throw new Error(`${base}${data?.hint ? ' ' + data.hint : ''}`.trim());
+        }
         direct = String(data?.url || '');
         if (!/^https:\/\//i.test(direct)) throw new Error('The server did not return a download address. Retry or rebuild.');
       } finally { clearTimeout(timer); }
@@ -88,11 +90,12 @@ export const BuildsView: React.FC = () => {
       if (!nativeBuild) {
         // Browser / TWA: use a temporary download link rather than navigating away from WyBuild.
         // The signed GitHub URL is short-lived and serves the ZIP directly without the Vercel proxy.
+        // No target=_blank: after the awaited request the click is no longer a fresh user gesture, so browsers and
+        // TWAs can block the new tab. GitHub's link is an attachment, so a same-window click just downloads.
         const a = document.createElement('a');
         a.href = direct;
         a.download = fileName;
         a.rel = 'noopener';
-        a.target = '_blank';
         a.style.position = 'fixed';
         a.style.left = '-9999px';
         document.body.appendChild(a);
@@ -106,6 +109,13 @@ export const BuildsView: React.FC = () => {
       try {
         const queued = await saveNativeFile(direct, fileName, classifyArtifact(fileName));
         setDownloadNotice(`Download started. Android is saving ${queued.filename} to ${queued.folder}; check your notification shade for progress.`);
+        if ((queued as any).queued && Number.isFinite((queued as any).requestId)) {
+          // DownloadManager works in the background; surface a failure instead of leaving "started" on screen.
+          void watchNativeDownload((queued as any).requestId).then((res) => {
+            if (res.state === 'done') setDownloadNotice(`Saved ${queued.filename} to ${queued.folder}.`);
+            else if (res.state === 'failed') { setDownloadNotice(''); setDownloadError(`Android could not finish the download: ${res.reason}. Tap Download again to get a fresh link.`); }
+          }).catch(() => {});
+        }
       } catch (nativeErr) {
         const msg = String((nativeErr as any)?.message || nativeErr || '');
         if (/cancel|dismiss/i.test(msg)) return; // user closed the share sheet
@@ -115,7 +125,10 @@ export const BuildsView: React.FC = () => {
       }
     } catch (e) {
       const aborted = (e as any)?.name === 'AbortError';
-      if (!isNative && !aborted && !/session expired/i.test(String((e as any)?.message || ''))) {
+      // Only fall back to the streaming proxy when the fast path itself was unavailable (network/timeout-free
+      // oddities). A real answer from the server (auth, gone, forbidden) is shown here, never by navigating the
+      // whole app to a raw JSON error page.
+      if (!isNative && !aborted && (e as any)?.name === 'TypeError') {
         // Fast path unavailable: fall back to the streaming proxy, which still downloads in a browser/TWA.
         window.location.assign(proxyUrl);
       } else {
