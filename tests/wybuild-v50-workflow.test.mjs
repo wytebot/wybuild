@@ -36,7 +36,7 @@ test('runtime config is injected with a root-absolute URL and checked in package
 
 test('Vercel runtime config does not remove WyBuild native API/auth handoff', () => {
   const apiBase = read('../src/services/apiBase.ts');
-  const login = read('../src/components/LoginScreen.tsx');
+  const login = read('../src/services/useNativeGithubLogin.ts');
   assert.match(apiBase, /runtimeConfig\(\)\.apiBaseUrl/);
   assert.match(apiBase, /CANONICAL_API/);
   assert.match(login, /Browser\.open\(\{ url/);
