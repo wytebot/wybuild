@@ -47,7 +47,7 @@ const nativeApiPrefixes = Array.isArray(runtimeConfig.apiPrefixes) && runtimeCon
 const nativeAuthMode = String(runtimeConfig.authMode || 'none');
 const rewriteNativeApi = (raw) => {
   try {
-    const value = typeof raw === 'string' ? raw : raw?.url;
+    const value = typeof raw === 'string' ? raw : raw instanceof URL ? raw.href : raw?.url;
     if (!value || !nativeApiBase) return raw;
     const u = new URL(value, location.href);
     if (u.origin === location.origin && nativeApiPrefixes.some(prefix => u.pathname === prefix || u.pathname.startsWith(prefix.replace(/\/$/, '') + '/'))) {
@@ -130,7 +130,7 @@ try {
   };
   installScrollQuality();
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', installScrollQuality, { once: true });
-  new MutationObserver(installScrollQuality).observe(document.documentElement, { childList: true, subtree: true });
+  new MutationObserver(installScrollQuality).observe(document.head || document.documentElement, { childList: true });
 } catch { /* scroll enhancements must never block native bridge startup */ }
 
 // Track the real visible WebView height. Android immersive/fullscreen can report a stale 100vh
@@ -183,7 +183,15 @@ const native = {
   },
   notifications: {
     permissions: () => safe(() => LocalNotifications.requestPermissions()),
-    schedule: (title, body, id = Date.now(), at = new Date(Date.now() + 1000)) => safe(() => LocalNotifications.schedule({ notifications: [{ id: Number(id) || 1, title: String(title), body: String(body || ''), schedule: { at: new Date(at) } }] })),
+    // Android notification ids are 32-bit ints: Date.now() (13 digits) overflows and makes the schedule call fail.
+    // The permission is requested here, from the user action that scheduled the notification, if it is not granted yet.
+    schedule: (title, body, id = Math.floor(Date.now() / 1000) % 2147483647, at = new Date(Date.now() + 1000)) => safe(async () => {
+      let perm = await LocalNotifications.checkPermissions();
+      if (perm.display !== 'granted') perm = await LocalNotifications.requestPermissions();
+      if (perm.display !== 'granted') throw new Error('Notification permission was not granted. Open Android settings for this app to allow notifications.');
+      const intId = Math.abs(Math.trunc(Number(id))) % 2147483647 || 1;
+      return LocalNotifications.schedule({ notifications: [{ id: intId, title: String(title), body: String(body || ''), schedule: { at: new Date(at), allowWhileIdle: true } }] });
+    }),
     cancel: (ids) => safe(() => LocalNotifications.cancel({ notifications: (Array.isArray(ids) ? ids : [ids]).map(id => ({ id: Number(id) })) })),
     list: () => safe(() => LocalNotifications.getPending()),
   },
@@ -218,10 +226,27 @@ const native = {
   clipboard: { read: () => safe(() => Clipboard.read()), write: (text) => safe(() => Clipboard.write({ string: String(text) })) },
   device: { info: () => safe(() => Device.getInfo()), id: () => safe(() => Device.getId()), battery: () => safe(() => Device.getBatteryInfo()) },
   files: {
-    write: (path, data, options = {}) => safe(() => Filesystem.writeFile({ path, data, directory: Directory.Documents, recursive: true, ...options })),
-    read: (path, options = {}) => safe(() => Filesystem.readFile({ path, directory: Directory.Documents, ...options })),
-    delete: (path) => safe(() => Filesystem.deleteFile({ path, directory: Directory.Documents })),
-    list: (path = '') => safe(() => Filesystem.readdir({ path, directory: Directory.Documents })),
+    // Public Documents can be refused on newer Android without extra permissions. Writes fall back to the app's private
+    // data folder (always writable) and reads/deletes/lists look in both, so a file saved either way is found again.
+    write: (path, data, options = {}) => safe(async () => {
+      try { return { ...(await Filesystem.writeFile({ path, data, directory: Directory.Documents, recursive: true, ...options })), directory: 'DOCUMENTS' }; }
+      catch { return { ...(await Filesystem.writeFile({ path, data, directory: Directory.Data, recursive: true, ...options })), directory: 'DATA' }; }
+    }),
+    // Private, permission-free file used to hand a generated file to the Android share sheet.
+    writeCache: (path, data, options = {}) => safe(() => Filesystem.writeFile({ path, data, directory: Directory.Cache, recursive: true, ...options })),
+    read: (path, options = {}) => safe(async () => {
+      try { return await Filesystem.readFile({ path, directory: Directory.Documents, ...options }); }
+      catch (first) { try { return await Filesystem.readFile({ path, directory: Directory.Data, ...options }); } catch { throw first; } }
+    }),
+    delete: (path) => safe(async () => {
+      let ok = false, last;
+      for (const directory of [Directory.Documents, Directory.Data]) { try { await Filesystem.deleteFile({ path, directory }); ok = true; } catch (e) { last = e; } }
+      if (!ok) throw last; return {};
+    }),
+    list: (path = '') => safe(async () => {
+      try { return await Filesystem.readdir({ path, directory: Directory.Documents }); }
+      catch (first) { try { return await Filesystem.readdir({ path, directory: Directory.Data }); } catch { throw first; } }
+    }),
     download: async (url, filename, options = {}) => safe(async () => {
       const parsed = new URL(url, location.href);
       if (parsed.protocol !== 'https:' || parsed.username || parsed.password) throw new Error('Downloads require a secure HTTPS URL.');
@@ -401,10 +426,12 @@ const native = {
     // Call on startup and on app resume to consume content shared into the app.
     getSharedContent: async () => {
       try {
-        const plugin = window.Capacitor?.Plugins?.WyBuildShareTarget;
-        if (!plugin?.getSharedContent) return { ok: false, error: 'Incoming share target is not enabled in this build.' };
+        const plugin = registerPlugin('WyBuildShareTarget');
+        if (!window.Capacitor?.isPluginAvailable?.('WyBuildShareTarget')) return { ok: false, error: 'Incoming share target is not enabled in this build.' };
         const result = await plugin.getSharedContent();
-        return { ok: true, ...result };
+        // Shared files arrive as private cache files; give the page URLs its WebView can load.
+        const files = (result.files || []).map((f) => ({ ...f, webPath: window.Capacitor.convertFileSrc(f.path) }));
+        return { ok: true, ...result, files };
       } catch (e) { return { ok: false, error: String(e?.message || e) }; }
     },
   },
