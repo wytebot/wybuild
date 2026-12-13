@@ -187,6 +187,20 @@ function send(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
+async function oauthStepWithTimeout(promise, label, timeoutMs = 8000) {
+  let timer;
+  try {
+    return await Promise.race([
+      Promise.resolve(promise),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new HttpError(503, `${label} timed out. Please retry GitHub sign-in.`, 'OAUTH_STEP_TIMEOUT', { hint: 'The authentication service or storage provider did not respond in time. Check Vercel function logs and storage health.' })), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 function redirect(res, location, cookies = []) {
   res.statusCode = 302;
   if (cookies.length) res.setHeader('Set-Cookie', cookies);
@@ -399,7 +413,7 @@ async function gh(session, path, init = {}) {
   // serverless budget (Vercel then returns a non-JSON 504). Dispatches, commits and artifact
   // downloads are excluded: they may succeed after the client gave up, and downloads are large.
   const verb = String(init.method || 'GET').toUpperCase();
-  const bounded = !init.signal && (((verb === 'GET' || verb === 'HEAD') && /\/(contents\/|actions\/secrets|actions\/workflows\/[^/?]+(\?|$))/.test(path)) || (verb === 'PUT' && /\/actions\/secrets\//.test(path)));
+  const bounded = !init.signal && (((verb === 'GET' || verb === 'HEAD') && (/^\/user(?:\?|$)/.test(path) || /\/(contents\/|actions\/secrets|actions\/workflows\/[^/?]+(\?|$))/.test(path))) || (verb === 'PUT' && /\/actions\/secrets\//.test(path)));
   try {
     return await fetchRetry(url, {
       ...init,
@@ -2406,7 +2420,11 @@ async function route(req, res, path, query) {
     // callback request, or mobile link delivery can otherwise make the second
     // invocation exchange the same code and surface GitHub's misleading
     // "incorrect or expired" error. Claim it atomically before contacting GitHub.
-    const callbackClaimed = await claimOAuthCallback({ kv, code: query.code });
+    const callbackClaimed = await oauthStepWithTimeout(
+      claimOAuthCallback({ kv, code: query.code }),
+      'GitHub callback storage check',
+      8000,
+    );
     if (!callbackClaimed) {
       if (oauth.native === true) {
         res.statusCode = 200;
@@ -2423,18 +2441,29 @@ async function route(req, res, path, query) {
     // the cookie. No KV store or second hop is involved, so a missing/unlinked
     // KV store can no longer break sign-in.
     const callbackUrl = `${appUrl(req)}/api/auth/callback`;
-    const tr = await fetch('https://github.com/login/oauth/access_token', {
-      method: 'POST',
-      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ client_id: env('GITHUB_CLIENT_ID'), client_secret: env('GITHUB_CLIENT_SECRET'), code: query.code, redirect_uri: callbackUrl }),
-    });
+    let tr;
+    try {
+      tr = await fetch('https://github.com/login/oauth/access_token', {
+        method: 'POST',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ client_id: env('GITHUB_CLIENT_ID'), client_secret: env('GITHUB_CLIENT_SECRET'), code: query.code, redirect_uri: callbackUrl }),
+        signal: AbortSignal.timeout(10000),
+      });
+    } catch (error) {
+      if (error?.name === 'TimeoutError' || error?.name === 'AbortError') throw new HttpError(504, 'GitHub took too long to complete sign-in. Start a fresh GitHub sign-in and try again.', 'GITHUB_OAUTH_EXCHANGE_TIMEOUT', { hint: 'The authorization code was not confirmed as exchanged. Start a new login rather than refreshing the callback URL.' });
+      throw new HttpError(502, `Could not reach GitHub to complete sign-in (${error?.cause?.code || error?.message || 'network error'}).`, 'GITHUB_OAUTH_UNREACHABLE', { hint: 'Check GitHub connectivity from Vercel and retry with a fresh sign-in.' });
+    }
     const t = await tr.json();
     if (!t.access_token) throw new HttpError(400, t.error_description || 'GitHub sign-in failed');
     const u = await ghJson({ token: t.access_token }, '/user');
     const session = { token: t.access_token, login: u.login, name: u.name || u.login, avatar: u.avatar_url, email: u.email || '', exp: Date.now() + 7 * 24 * 3600 * 1000 };
     if (oauth.native === true) {
       const code = crypto.randomBytes(32).toString('base64url');
-      await kv.set(handoffKey(code), { challenge: oauth.challenge, returnScheme: oauth.returnScheme, session, createdAt: Date.now() }, { ex: 120 });
+      await oauthStepWithTimeout(
+        kv.set(handoffKey(code), { challenge: oauth.challenge, returnScheme: oauth.returnScheme, session, createdAt: Date.now() }, { ex: 120 }),
+        'Secure app handoff storage',
+        8000,
+      );
       const deepLink = `${oauth.returnScheme}://auth?code=${encodeURIComponent(code)}`;
       res.statusCode = 200; res.setHeader('Content-Type', 'text/html; charset=utf-8'); res.setHeader('Cache-Control', 'no-store');
       res.end(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>Return to WyBuild</title><main style="font:16px system-ui;max-width:34rem;margin:12vh auto;padding:24px;color:#e2e8f0;background:#020617;border-radius:16px"><h1>Return to WyBuild</h1><p>Your GitHub sign-in is complete. Tap the button to return to the app.</p><p><a style="display:inline-block;background:#34d399;color:#022c22;padding:12px 18px;border-radius:8px;font-weight:700;text-decoration:none" href="${deepLink}">Open WyBuild</a></p><p>If the button does not open the app, copy this one-time manual code into WyBuild. It expires in 2 minutes.</p><code style="display:block;overflow-wrap:anywhere;padding:12px;background:#111827">${code}</code><p>This code can only be used once. Do not share it.</p></main><script>setTimeout(()=>location.href=${JSON.stringify(deepLink)},350)</script>`);
