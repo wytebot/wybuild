@@ -294,7 +294,7 @@ public class WyBuildDownloadsPlugin extends Plugin {
       request.setDescription("WyBuild download");
       request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
       request.setAllowedOverMetered(true);
-      request.setAllowedOverRoaming(false);
+      request.setAllowedOverRoaming(true);
       // Android 10+: DownloadManager creates the public subfolders itself (java.io.File is blocked by scoped storage).
       // Android 9 and older would need WRITE_EXTERNAL_STORAGE, so keep the file in the app's own external folder instead.
       boolean publicDownloads = Build.VERSION.SDK_INT >= 29;
