@@ -56,7 +56,7 @@ test('OAuth callback bounds storage, GitHub exchange and native handoff waits', 
   assert.match(source, /async function oauthStepWithTimeout\(/);
   assert.match(callback, /oauthStepWithTimeout\(\s*claimOAuthCallback/);
   assert.match(callback, /signal: AbortSignal\.timeout\(10000\)/);
-  assert.match(callback, /oauthStepWithTimeout\(\s*kv\.set\(handoffKey/);
+  assert.match(callback, /oauthStepWithTimeout\(\s*Promise\.all\(\[\s*kv\.set\(handoffKey/);
 });
 
 test('GitHub /user profile request is included in bounded idempotent calls', async () => {

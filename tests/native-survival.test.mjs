@@ -165,9 +165,9 @@ test('welcome flow and actionable build evidence are wired', async () => {
 
 test('native login deduplicates the same one-time callback delivered by Capacitor launch and appUrlOpen', async () => {
   const fs = await import('node:fs');
-  const source = fs.readFileSync(new URL('../src/components/LoginScreen.tsx', import.meta.url), 'utf8');
-  assert.match(source, /handledNativeCodes = useRef<Set<string>>\(new Set\(\)\)/);
-  assert.match(source, /if \(handledNativeCodes\.current\.has\(code\)\) return/);
-  assert.match(source, /handledNativeCodes\.current\.add\(code\)/);
-  assert.match(source, /This one-time code has already been submitted/);
+  const source = fs.readFileSync(new URL('../src/services/useNativeGithubLogin.ts', import.meta.url), 'utf8');
+  assert.match(source, /handledCodes = useRef<Set<string>>\(new Set\(\)\)/);
+  assert.match(source, /if \(handledCodes\.current\.has\(code\)\) return Promise\.resolve\(false\)/);
+  assert.match(source, /handledCodes\.current\.add\(code\)/);
+  assert.match(source, /That one-time code was already used/);
 });
