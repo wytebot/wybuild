@@ -39,3 +39,12 @@ test('server: bare "fetch failed" becomes a retryable 502, and GitHub calls retr
   assert.match(server, /NEVER_SENT\.has\(code\)/);
   assert.match(kv, /STORAGE_UNAVAILABLE/);
 });
+
+test('storage fallback rejects placeholder URLs and gives actionable DNS diagnostics', () => {
+  assert.match(kv, /STORAGE_CONFIG_INVALID/);
+  assert.match(kv, /your-project\|project-ref\|example\|placeholder/);
+  assert.match(kv, /STORAGE_DNS_FAILED/);
+  assert.match(kv, /Supabase storage hostname could not be resolved/);
+  assert.match(kv, /Project Settings → API/);
+  assert.match(kv, /No build was started/);
+});
