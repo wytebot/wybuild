@@ -1,5 +1,5 @@
 /* WyBuild offline-first application shell. Network-only actions (auth, billing, builds, APIs) remain network-only. */
-const VERSION = 'wybuild-pwa-v3';
+const VERSION = 'wybuild-pwa-v4';
 const SHELL = VERSION + '-shell';
 const ASSETS = VERSION + '-assets';
 const PRECACHE = ['/', '/manifest.webmanifest', '/favicon.svg', '/icon-192.png', '/icon-512.png'];
@@ -27,8 +27,13 @@ async function navigation(request) {
 }
 async function staticAsset(request) {
   const cached = await caches.match(request); if (cached) return cached;
-  try { const response = await fetch(request); if (response && response.ok) (await caches.open(ASSETS)).put(request, response.clone()).catch(() => {}); return response && response.ok ? response : (cached || response || Response.error()); }
-  catch (e) { return cached || Response.error(); }
+  // Weak links drop chunk downloads often: try once more before giving up.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try { const response = await fetch(request.clone()); if (response && response.ok) { (await caches.open(ASSETS)).put(request, response.clone()).catch(() => {}); return response; } if (response && response.status < 500) return response; }
+    catch (e) { /* retry below */ }
+    if (attempt === 0) await new Promise(r => setTimeout(r, 1200));
+  }
+  return cached || Response.error();
 }
 async function revalidate(request) {
   const cache = await caches.open(SHELL), cached = await cache.match(request);

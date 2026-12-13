@@ -22,7 +22,7 @@ import {
   INITIAL_WEBHOOKS,
   INITIAL_DELIVERIES,
 } from '../data/mockData';
-import { api, ApiError, repoFromUrl, RepoInspection, UsageInfo } from '../services/api';
+import { api, ApiError, repoFromUrl, RepoInspection, UsageInfo, clearApiCache, getNetworkFailStreak } from '../services/api';
 import { idbGet, idbSet, idbDelete, idbFlush, requestPersistentStorage, StorageQuotaError } from '../lib/indexedDbStorage';
 
 interface AppContextType {
@@ -477,6 +477,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (repos.length && selectedRepo && !repos.some((r) => r.fullName.toLowerCase() === selectedRepo.toLowerCase())) selectRepo('');
   }, [repos, selectedRepo, selectRepo]);
 
+  // Weak-signal recovery: while the server cannot be reached (and there is no saved sign-in to open with),
+  // keep trying with a growing delay instead of waiting for a manual tap. Coming back online retries at once.
+  useEffect(() => {
+    if (authState !== 'unreachable') return;
+    let n = 0;
+    let timer = 0;
+    const schedule = () => {
+      timer = window.setTimeout(() => { void refreshMe(); n++; schedule(); }, Math.min(30000, 3000 * 2 ** n));
+    };
+    const onOnline = () => { window.clearTimeout(timer); n = 0; void refreshMe(); schedule(); };
+    schedule();
+    window.addEventListener('online', onOnline);
+    return () => { window.clearTimeout(timer); window.removeEventListener('online', onOnline); };
+  }, [authState, refreshMe]);
+
+  // When the connection returns, refresh account and builds right away (they may be showing saved data).
+  useEffect(() => {
+    if (authState !== 'authed') return;
+    const onOnline = () => { void refreshMe(); void refreshRuns(); };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, [authState, refreshMe, refreshRuns]);
+
   // Poll GitHub runs: fast while something is running, slow otherwise, paused when the tab is hidden
   useEffect(() => {
     if (authState !== 'authed') return;
@@ -490,7 +513,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (stop) return;
       window.clearTimeout(timer);
       const active = awaitingRef.current || buildsRef.current.some((b) => b.status === 'running' || b.status === 'queued');
-      timer = window.setTimeout(tick, active ? 3500 : 30000);
+      // Slow down while requests are failing so a weak link is not hammered (doubles up to 8x).
+      const slow = Math.min(8, 2 ** Math.min(3, getNetworkFailStreak()));
+      timer = window.setTimeout(tick, (active ? 3500 : 30000) * slow);
     };
     tick();
     // Coming back to the tab refreshes immediately instead of waiting out the slow background interval.
@@ -515,10 +540,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     if (authState !== 'authed' || !activeBuildId) return;
     fetchDetail(activeBuildId);
+    let busy = false;
+    let skip = 0;
     const t = window.setInterval(() => {
-      if (document.hidden) return; // no log polling for a tab nobody is looking at
+      if (document.hidden || busy) return; // no log polling for a hidden tab, and never stack requests on a slow link
+      if (getNetworkFailStreak() > 0 && skip++ % (1 + Math.min(4, getNetworkFailStreak())) !== 0) return;
       const b = buildsRef.current.find((x) => x.id === activeBuildId);
-      if (b && (b.status === 'running' || b.status === 'queued' || b.steps.length === 0)) fetchDetail(activeBuildId);
+      if (b && (b.status === 'running' || b.status === 'queued' || b.steps.length === 0)) { busy = true; void fetchDetail(activeBuildId).finally(() => { busy = false; }); }
     }, 3000);
     return () => window.clearInterval(t);
   }, [authState, activeBuildId, fetchDetail]);
@@ -772,6 +800,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } finally {
       setUser(null);
       try { localStorage.removeItem('wybuild:lastKnownUser'); } catch {}
+      clearApiCache();
       setHydratedFor(null);
       resetSessionData();
       setSubscription(EMPTY_SUB);

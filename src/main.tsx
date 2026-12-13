@@ -88,17 +88,17 @@ if (import.meta.env.PROD && 'serviceWorker' in navigator && !(window as any).Cap
     if (timer) window.clearTimeout(timer);
     if (!offline) timer = window.setTimeout(() => { toast.style.transform = 'translate(-50%, -150%)'; }, 2600);
   };
-  const update = (online: boolean) => {
-    if (currentOnline === undefined) { currentOnline = online; if (!online) show("You're offline", true); return; }
+  const update = (online: boolean, message?: string) => {
+    if (currentOnline === undefined) { currentOnline = online; if (!online) show(message || "You're offline", true); return; }
     if (currentOnline === online) return;
     currentOnline = online;
-    show(online ? "You're back online" : "You're offline", !online);
+    show(online ? "You're back online" : (message || "You're offline"), !online);
   };
   window.addEventListener('offline', () => update(false));
   window.addEventListener('online', () => update(true));
   window.addEventListener('wybuild:network', (event: Event) => {
-    const detail = (event as CustomEvent<{online?: boolean}>).detail;
-    if (typeof detail?.online === 'boolean') update(detail.online);
+    const detail = (event as CustomEvent<{online?: boolean; message?: string}>).detail;
+    if (typeof detail?.online === 'boolean') update(detail.online, detail.message);
   });
   const cap = (window as any).Capacitor;
   if (cap?.isNativePlatform?.()) {

@@ -30,19 +30,120 @@ function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return p;
 }
 
+// ---- Weak-connection resilience -------------------------------------------------------------------------------
+// Reads (GET) are retried with backoff and fall back to the last good copy; writes are never retried automatically,
+// because a request that timed out on a slow link may still have been accepted by the server.
+const RETRY_STATUS = new Set([408, 429, 502, 503, 504]);
+const READ_TIMEOUT_MS = 30_000;
+const WRITE_TIMEOUT_MS = 90_000;
+const GET_ATTEMPTS = 3;
+const CACHE_PREFIX = 'wybuild:gc:';
+const CACHE_MAX_CHARS = 400_000;
+const CACHE_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
+// Only read-only views that are safe to show slightly stale. Billing/inspection/build-trigger calls are never cached.
+const CACHEABLE = /^(me|repos|runs|run|keystore|billing\/config)(\?|$)/;
+
+let failStreak = 0;
+let degraded = false;
+/** Consecutive failed network calls; lets pollers slow down instead of hammering a weak link. */
+export const getNetworkFailStreak = () => failStreak;
+
+function announceNetwork(online: boolean, message?: string) {
+  try { window.dispatchEvent(new CustomEvent('wybuild:network', { detail: { online, message } })); } catch { /* non-browser */ }
+}
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const backoffMs = (attempt: number, retryAfter?: string | null) => {
+  const secs = Number(retryAfter);
+  if (Number.isFinite(secs) && secs > 0) return Math.min(secs * 1000, 8000);
+  return Math.min(6000, 700 * 2 ** attempt) + Math.floor(Math.random() * 400);
+};
+
+export function clearApiCache() {
+  try {
+    for (const k of Object.keys(localStorage)) if (k.startsWith(CACHE_PREFIX)) localStorage.removeItem(k);
+  } catch { /* storage unavailable */ }
+}
+function readCache<T>(path: string): T | null {
+  if (!CACHEABLE.test(path)) return null;
+  try {
+    const raw = localStorage.getItem(CACHE_PREFIX + path);
+    if (!raw) return null;
+    const { at, data } = JSON.parse(raw) as { at: number; data: T };
+    return Date.now() - at <= CACHE_MAX_AGE_MS ? data : null;
+  } catch { return null; }
+}
+function writeCache(path: string, data: unknown) {
+  if (!CACHEABLE.test(path)) return;
+  try {
+    if (path === 'me') {
+      // A different account signing in on this device must never be shown the previous account's saved data.
+      const login = String((data as any)?.user?.login || '').toLowerCase();
+      if (login && localStorage.getItem(CACHE_PREFIX + 'owner') !== login) { clearApiCache(); localStorage.setItem(CACHE_PREFIX + 'owner', login); }
+    }
+    const raw = JSON.stringify({ at: Date.now(), data });
+    if (raw.length > CACHE_MAX_CHARS) return;
+    localStorage.setItem(CACHE_PREFIX + path, raw);
+  } catch { /* quota or private mode: the cache is only a convenience */ }
+}
+
+async function fetchWithTimeout(url: string, init: RequestInit, ms: number): Promise<Response> {
+  const ctrl = new AbortController();
+  const outer = init.signal;
+  const onAbort = () => ctrl.abort();
+  if (outer) { if (outer.aborted) ctrl.abort(); else outer.addEventListener('abort', onAbort, { once: true }); }
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  try { return await fetch(url, { ...init, signal: ctrl.signal }); }
+  finally { clearTimeout(timer); outer?.removeEventListener('abort', onAbort); }
+}
+
 async function requestNow<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const method = init.method || 'GET';
+  const method = (init.method || 'GET').toUpperCase();
+  const isRead = method === 'GET';
   const where = `${method} /api/${path.split('?')[0]}`;
-  let res: Response;
+  const timeoutMs = isRead ? READ_TIMEOUT_MS : WRITE_TIMEOUT_MS;
+  let res: Response | null = null;
+  let timedOut = false;
   try {
     const mergedHeaders = await authHeaders({ ...(init.body ? { 'Content-Type': 'application/json' } : {}), ...(init.headers as Record<string, string> || {}) });
-    res = await fetch(apiUrl(path), { credentials: isNative() ? 'omit' : 'same-origin', ...init, headers: mergedHeaders });
+    const attempts = isRead ? GET_ATTEMPTS : 1;
+    for (let i = 0; i < attempts; i++) {
+      const started = Date.now();
+      try {
+        res = await fetchWithTimeout(apiUrl(path), { credentials: isNative() ? 'omit' : 'same-origin', ...init, headers: mergedHeaders }, timeoutMs);
+        if (RETRY_STATUS.has(res.status) && i < attempts - 1) { const wait = backoffMs(i, res.headers.get('Retry-After')); res = null; await sleep(wait); continue; }
+        break;
+      } catch (e) {
+        res = null;
+        if (init.signal?.aborted) throw e; // the caller cancelled on purpose: no retry
+        timedOut = Date.now() - started >= timeoutMs - 50;
+        if (i < attempts - 1) { await sleep(backoffMs(i)); continue; }
+        throw e;
+      }
+    }
   } catch {
-    throw new ApiError(`Could not reach the WyBuild server (${where}).`, 0, 'NETWORK', navigator.onLine ? 'The server may be redeploying or blocked by an extension/VPN. Retry in a few seconds.' : 'You appear to be offline.');
+    failStreak++;
+    const saved = isRead ? readCache<T>(path) : null;
+    if (saved) { degraded = true; announceNetwork(false, 'Weak connection: showing saved data'); return saved; }
+    throw new ApiError(
+      timedOut ? `The WyBuild server took too long to answer (${where}).` : `Could not reach the WyBuild server (${where}).`,
+      0, 'NETWORK',
+      !navigator.onLine ? 'You appear to be offline.'
+        : isRead ? 'Your connection looks weak or the server may be redeploying. Retry in a few seconds.'
+        : 'Your connection looks weak. If this action may have gone through, check its status before sending it again.',
+    );
   }
+  if (!res) throw new ApiError(`Could not reach the WyBuild server (${where}).`, 0, 'NETWORK');
+  if (isRead && res.status >= 500) {
+    // Still failing after retries: prefer the last good copy over an error screen.
+    const saved = readCache<T>(path);
+    if (saved) { failStreak++; degraded = true; announceNetwork(false, 'Weak connection: showing saved data'); return saved; }
+  }
+  failStreak = 0;
+  if (degraded && res.status < 500) { degraded = false; announceNetwork(true); }
   const raw = await res.text();
   let data: any = {};
   try { data = raw ? JSON.parse(raw) : {}; } catch { data = null; }
+  if (res.status === 401) clearApiCache();
   if (!res.ok) {
     if (data === null) {
       // the response was not our JSON error: a platform page (Vercel 404/500/timeout) rather than the app
@@ -55,6 +156,7 @@ async function requestNow<T>(path: string, init: RequestInit = {}): Promise<T> {
     }
     throw new ApiError(data.error || `${where} failed with HTTP ${res.status} ${res.statusText}.`, res.status, data.code, data.hint, data.details);
   }
+  if (isRead && data) writeCache(path, data);
   return (data ?? {}) as T;
 }
 
