@@ -32,6 +32,9 @@ const server = readFileSync('api/index.js', 'utf8');
 const kv = readFileSync('lib/kv.js', 'utf8');
 test('server: bare "fetch failed" becomes a retryable 502, and GitHub calls retry only when safe', () => {
   assert.match(server, /code: 'UPSTREAM_UNREACHABLE'/);
+  assert.match(server, /function networkFailureDetails\(error\)/);
+  assert.match(server, /current = current\.cause/);
+  assert.match(server, /requestId/);
   assert.match(server, /return await fetchRetry\(url, \{/);
   assert.match(server, /NEVER_SENT\.has\(code\)/);
   assert.match(kv, /STORAGE_UNAVAILABLE/);
