@@ -14,3 +14,28 @@ export async function consumeHandoff({ kv, code, verifier, now = Date.now() }) {
   await kv.del(key);
   return record;
 }
+
+/**
+ * Polling fallback for the native hand-off. The callback page stores the one-time hand-off code under a key derived
+ * from the app's PKCE challenge, so the app can pick it up with its PKCE verifier even when the browser could not
+ * reopen it through the custom scheme (Custom Tabs often block script-started redirects). The verifier never leaves
+ * the device until it is presented here, and only the holder of the verifier can derive the lookup key.
+ */
+export const pendingKey = (challenge) => `wb:native-pending:${crypto.createHash('sha256').update(String(challenge)).digest('hex')}`;
+export async function storePendingHandoff({ kv, challenge, code, now = Date.now() }) {
+  return kv.set(pendingKey(challenge), { code, createdAt: now }, { ex: 120 });
+}
+export async function pollHandoff({ kv, verifier, now = Date.now() }) {
+  if (!/^[A-Za-z0-9._~-]{43,128}$/.test(String(verifier || ''))) throw Object.assign(new Error('The sign-in verifier is invalid.'), { code: 'BAD_HANDOFF', status: 400 });
+  const key = pendingKey(pkceChallenge(verifier));
+  const pending = await kv.get(key);
+  if (!pending || !pending.code) return null;
+  try {
+    const record = await consumeHandoff({ kv, code: pending.code, verifier, now });
+    await kv.del(key);
+    return record;
+  } catch (error) {
+    if (error?.code === 'HANDOFF_EXPIRED' || error?.code === 'HANDOFF_REPLAY') await kv.del(key);
+    throw error;
+  }
+}

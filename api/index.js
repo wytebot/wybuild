@@ -9,7 +9,7 @@ import nacl from 'tweetnacl';
 import blake from 'blakejs';
 import JSZip from 'jszip';
 import { analyzeCompatibility } from '../workflow/wybuild/compat-analyzer.mjs';
-import { handoffKey, consumeHandoff } from './native-handoff.mjs';
+import { handoffKey, consumeHandoff, pollHandoff, pendingKey, storePendingHandoff } from './native-handoff.mjs';
 import { claimOAuthCallback } from './oauth-callback.mjs';
 import { initializeApp as initializeFirebaseAdminApp, cert as firebaseAdminCert, getApps as getFirebaseAdminApps } from 'firebase-admin/app';
 import { getMessaging as getFirebaseAdminMessaging } from 'firebase-admin/messaging';
@@ -199,6 +199,25 @@ async function oauthStepWithTimeout(promise, label, timeoutMs = 8000) {
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+function nativePage(res, { title, body, deepLink = '', code = '' }) {
+  res.statusCode = 200;
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  const button = deepLink ? `<p><a style="display:inline-block;background:#34d399;color:#022c22;padding:14px 22px;border-radius:10px;font-weight:700;text-decoration:none" href="${deepLink}">Open WyBuild</a></p>` : '';
+  const manual = code ? `<details style="margin-top:20px"><summary style="cursor:pointer;color:#94a3b8">App did not open? Use a one-time code</summary><p style="color:#94a3b8">Paste this into WyBuild. It works once and expires in 2 minutes. Do not share it.</p><code style="display:block;overflow-wrap:anywhere;padding:12px;background:#111827;border-radius:8px">${code}</code></details>` : '';
+  const jump = deepLink ? `<script>setTimeout(function(){location.href=${JSON.stringify(deepLink)}},350)</script>` : '';
+  res.end(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark"><title>${title}</title><main style="font:16px system-ui;max-width:34rem;margin:10vh auto;padding:24px;color:#e2e8f0;background:#020617;border-radius:16px"><h1 style="margin-top:0">${title}</h1>${body}${button}${manual}</main>${jump}`);
+}
+
+async function issueNativeSession(record) {
+  const jti = crypto.randomBytes(24).toString('base64url');
+  const session = { ...record.session, aud: 'native', jti, exp: Date.now() + 24 * 3600 * 1000 };
+  await kv.set(`wb:native-session:${jti}`, { login: session.login, createdAt: Date.now() }, { ex: 24 * 3600 });
+  // Whichever path (deep link, poll or manual code) redeemed the hand-off, the other paths must not find it again.
+  if (record.challenge) await kv.del(pendingKey(record.challenge)).catch(() => {});
+  return { ok: true, accessToken: seal(session), expiresAt: session.exp, user: { login: session.login, name: session.name, avatar: session.avatar, email: session.email } };
 }
 
 function redirect(res, location, cookies = []) {
@@ -2385,7 +2404,7 @@ async function route(req, res, path, query) {
     }
   }
   const nativeOrigin = ['https://localhost', 'capacitor://localhost'].includes(String(req.headers.origin || '')) || (process.env.NODE_ENV !== 'production' && String(req.headers.origin || '') === 'http://localhost');
-  const nativeBootstrap = nativeOrigin && ((path === 'auth/native/exchange' && post) || (path === 'auth/token' && post && String(req.headers['x-wybuild-native'] || '') === '1'));
+  const nativeBootstrap = nativeOrigin && (((path === 'auth/native/exchange' || path === 'auth/native/poll') && post) || (path === 'auth/token' && post && String(req.headers['x-wybuild-native'] || '') === '1'));
   if (m !== 'GET' && !sameOrigin(req) && !bearerRequest && !nativeBootstrap && path !== 'billing/webhook') throw new HttpError(403, 'Bad origin');
 
   /* auth */
@@ -2414,6 +2433,12 @@ async function route(req, res, path, query) {
 
   if (path === 'auth/callback') {
     const oauth = readOAuthState(query.state);
+    if (oauth && !query.code && query.error) {
+      // The person cancelled on GitHub (access_denied) or GitHub refused the request: say so instead of showing raw JSON.
+      const denied = String(query.error) === 'access_denied';
+      if (oauth.native === true) return nativePage(res, { title: denied ? 'Sign-in cancelled' : 'GitHub sign-in failed', body: `<p>${denied ? 'You cancelled the GitHub sign-in.' : 'GitHub could not complete the sign-in.'} Return to WyBuild and tap Sign in with GitHub to try again.</p>` });
+      return redirect(res, '/');
+    }
     if (!query.code || !oauth) throw new HttpError(400, 'Invalid or expired OAuth state. Please start GitHub sign-in again.');
 
     // GitHub authorization codes are single-use. A browser refresh, duplicate
@@ -2426,13 +2451,7 @@ async function route(req, res, path, query) {
       8000,
     );
     if (!callbackClaimed) {
-      if (oauth.native === true) {
-        res.statusCode = 200;
-        res.setHeader('Content-Type', 'text/html; charset=utf-8');
-        res.setHeader('Cache-Control', 'no-store');
-        res.end('<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign-in already processing</title><main style="font:16px system-ui;max-width:34rem;margin:12vh auto;padding:24px"><h1>Sign-in already processing</h1><p>This GitHub callback has already been received. Return to WyBuild. If the app did not sign in, close this page and start a fresh GitHub sign-in.</p></main>');
-        return;
-      }
+      if (oauth.native === true) return nativePage(res, { title: 'Sign-in already received', body: '<p>This GitHub callback was already received. Return to WyBuild; it finishes signing in on its own. If it does not, close this page and start a fresh GitHub sign-in.</p>' });
       return redirect(res, '/');
     }
 
@@ -2460,13 +2479,15 @@ async function route(req, res, path, query) {
     if (oauth.native === true) {
       const code = crypto.randomBytes(32).toString('base64url');
       await oauthStepWithTimeout(
-        kv.set(handoffKey(code), { challenge: oauth.challenge, returnScheme: oauth.returnScheme, session, createdAt: Date.now() }, { ex: 120 }),
+        Promise.all([
+          kv.set(handoffKey(code), { challenge: oauth.challenge, returnScheme: oauth.returnScheme, session, createdAt: Date.now() }, { ex: 120 }),
+          storePendingHandoff({ kv, challenge: oauth.challenge, code }),
+        ]),
         'Secure app handoff storage',
         8000,
       );
       const deepLink = `${oauth.returnScheme}://auth?code=${encodeURIComponent(code)}`;
-      res.statusCode = 200; res.setHeader('Content-Type', 'text/html; charset=utf-8'); res.setHeader('Cache-Control', 'no-store');
-      res.end(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>Return to WyBuild</title><main style="font:16px system-ui;max-width:34rem;margin:12vh auto;padding:24px;color:#e2e8f0;background:#020617;border-radius:16px"><h1>Return to WyBuild</h1><p>Your GitHub sign-in is complete. Tap the button to return to the app.</p><p><a style="display:inline-block;background:#34d399;color:#022c22;padding:12px 18px;border-radius:8px;font-weight:700;text-decoration:none" href="${deepLink}">Open WyBuild</a></p><p>If the button does not open the app, copy this one-time manual code into WyBuild. It expires in 2 minutes.</p><code style="display:block;overflow-wrap:anywhere;padding:12px;background:#111827">${code}</code><p>This code can only be used once. Do not share it.</p></main><script>setTimeout(()=>location.href=${JSON.stringify(deepLink)},350)</script>`);
+      nativePage(res, { title: 'Return to WyBuild', body: '<p>You are signed in with GitHub. Tap the button to go back to the app. If you switch back yourself, WyBuild finishes signing in automatically.</p>', deepLink, code });
       return;
     }
     return redirect(res, '/', [cookie(SESSION_COOKIE, seal(session), 7 * 24 * 3600)]);
@@ -2482,9 +2503,22 @@ async function route(req, res, path, query) {
     let record;
     try { record = await consumeHandoff({ kv, code, verifier }); }
     catch (e) { throw new HttpError(e.status || 400, e.message || 'The sign-in code could not be exchanged.', e.code || 'HANDOFF_FAILED'); }
-    const jti = crypto.randomBytes(24).toString('base64url'); const session = { ...record.session, aud: 'native', jti, exp: Date.now() + 24 * 3600 * 1000 };
-    await kv.set(`wb:native-session:${jti}`, { login: session.login, createdAt: Date.now() }, { ex: 24 * 3600 });
-    return send(res, 200, { ok: true, accessToken: seal(session), expiresAt: session.exp, user: { login: session.login, name: session.name, avatar: session.avatar, email: session.email } });
+    return send(res, 200, await issueNativeSession(record));
+  }
+
+  if (path === 'auth/native/poll' && post) {
+    // Fallback to the custom-scheme return: the app presents its PKCE verifier and receives the session as soon as
+    // the callback page has stored it. Answers 200 {pending:true} until then, so the app can keep waiting quietly.
+    const verifier = String(bodyOf(req).verifier || '');
+    const ip = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown').split(',')[0].trim();
+    const rateKey = `wb:native-poll-rate:${crypto.createHash('sha256').update(ip).digest('hex')}`;
+    const attempts = await kv.incr(rateKey); if (attempts === 1) await kv.expire(rateKey, 60);
+    if (attempts > 240) throw new HttpError(429, 'Too many sign-in checks. Wait a minute and try again.', 'HANDOFF_RATE_LIMIT');
+    let record;
+    try { record = await pollHandoff({ kv, verifier }); }
+    catch (e) { throw new HttpError(e.status || 400, e.message || 'The sign-in could not be completed.', e.code || 'HANDOFF_FAILED'); }
+    if (!record) return send(res, 200, { ok: true, pending: true });
+    return send(res, 200, await issueNativeSession(record));
   }
 
   if (path === 'auth/token' && post) {
