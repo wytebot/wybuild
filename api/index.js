@@ -3549,7 +3549,25 @@ async function route(req, res, path, query) {
   throw new HttpError(404, `Unknown WyBuild API route: ${m} /api/${path}`, 'UNKNOWN_ROUTE', { hint: 'The frontend and API are out of sync (stale deployment or cached page). Redeploy and hard-refresh.', details: { route: `${m} /api/${path}` } });
 }
 
+function networkFailureDetails(error) {
+  // SDKs and Node's fetch wrap transport errors differently. Inspect a short cause chain
+  // instead of relying on the outer error being a TypeError (which missed Firebase SDK errors).
+  const seen = new Set();
+  let current = error;
+  for (let depth = 0; current && depth < 5 && !seen.has(current); depth++, current = current.cause) {
+    seen.add(current);
+    const message = String(current.message || current);
+    const code = String(current.code || current.errno || current.cause?.code || '');
+    if (/fetch failed|network error|socket hang up|connection reset|ECONN|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|UND_ERR_CONNECT/i.test(`${message} ${code}`)) {
+      return { code: code || current.cause?.code || 'NETWORK_ERROR', message };
+    }
+  }
+  return null;
+}
+
 export default async function handler(req, res) {
+  const requestId = String(req.headers['x-vercel-id'] || req.headers['x-request-id'] || crypto.randomUUID()).slice(0, 160);
+  res.setHeader('X-Request-Id', requestId);
   const origin = String(req.headers.origin || '');
   const allowed = origin === 'https://localhost' || origin === 'capacitor://localhost' || (process.env.NODE_ENV !== 'production' && origin === 'http://localhost');
   if (origin && allowed) {
@@ -3564,20 +3582,23 @@ export default async function handler(req, res) {
     const path = url.pathname.replace(/^\/api\//, '').replace(/\/$/, '');
     await route(req, res, path, Object.fromEntries(url.searchParams));
   } catch (e) {
-    if (!(e instanceof HttpError)) console.error(e);
     if (res.headersSent) return res.end();
-    // A bare network failure from any upstream (GitHub, storage, Drive...) is a temporary 502, not an app crash.
-    if (!(e instanceof HttpError) && !e?.status && e?.name === 'TypeError' && /fetch failed|network|socket|ECONN|ENOTFOUND/i.test(String(e?.message || ''))) {
-      const code = e?.cause?.code || e?.code;
+    const transport = !(e instanceof HttpError) && !e?.status ? networkFailureDetails(e) : null;
+    if (transport) {
+      // Keep the full cause chain in server logs, but expose only a safe diagnostic ID to the client.
+      console.error('[WyBuild upstream network failure]', JSON.stringify({ requestId, code: transport.code, message: transport.message.slice(0, 240) }));
       return send(res, 502, {
-        error: `A service WyBuild depends on could not be reached${code ? ` (${code})` : ''}.`,
+        error: 'WyBuild could not reach one of its required services. Your request was not confirmed.',
         code: 'UPSTREAM_UNREACHABLE',
-        hint: 'This is usually a brief network blip. Retry in a few seconds; if you were starting a build, open Builds and check before sending it again.',
+        requestId,
+        hint: 'Check the Vercel Function logs using this diagnostic ID. If this happened while starting a build, open Builds and refresh before trying again.',
       });
     }
+    if (!(e instanceof HttpError)) console.error('[WyBuild API failure]', JSON.stringify({ requestId, message: String(e?.message || e).slice(0, 240), stack: String(e?.stack || '').slice(0, 1200) }));
     send(res, e.status || 500, {
       error: e instanceof HttpError ? e.message : `Unexpected server error: ${String(e?.message || e).slice(0, 200)}`,
       ...(e.code ? { code: e.code } : e instanceof HttpError ? {} : { code: 'INTERNAL' }),
+      requestId,
       ...(e.hint ? { hint: e.hint } : {}),
       ...(e.details ? { details: e.details } : {}),
     });
