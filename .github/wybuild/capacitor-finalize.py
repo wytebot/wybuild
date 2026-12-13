@@ -215,7 +215,7 @@ if 'android.permission.ACCESS_FINE_LOCATION' in names and 'android.permission.AC
 if {'BLUETOOTH_CONNECT','BLUETOOTH_SCAN'} & permissions and manifest.exists():
     _mt = manifest.read_text(encoding='utf-8')
     _legacy = []
-    if not re.search(r'android\.permission\.BLUETOOTH\b', _mt): _legacy.append('    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />')
+    if 'android.permission.BLUETOOTH' not in _mt: _legacy.append('    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />')
     if 'android.permission.BLUETOOTH_ADMIN' not in _mt: _legacy.append('    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />')
     if _legacy:
         _pos = _mt.find('>', _mt.find('<manifest')) + 1
@@ -418,8 +418,7 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 public class WyBuildContactsPlugin extends Plugin {
   @PluginMethod public void pick(PluginCall call) {
     Intent intent = new Intent(Intent.ACTION_PICK, ContactsContract.CommonDataKinds.Phone.CONTENT_URI);
-    try { startActivityForResult(call, intent, \"contactPicked\"); }
-    catch (Exception e) { call.reject(\"No contacts app is available on this device\", \"PICKER_UNAVAILABLE\", e); }
+    startActivityForResult(call, intent, \"contactPicked\");
   }
   @ActivityCallback private void contactPicked(PluginCall call, ActivityResult result) {
     if (call == null) return;
@@ -685,116 +684,39 @@ if 'sharetarget' in (config.get('nativeFeatures') or []) and manifest.exists():
     plugin_dir.mkdir(parents=True, exist_ok=True)
     plugin_java = plugin_dir / 'WyBuildShareTargetPlugin.java'
     plugin_java.write_text('''package com.wybuild.sharetarget;
-import android.app.Activity;
-import android.content.ClipData;
 import android.content.Intent;
-import android.database.Cursor;
 import android.net.Uri;
-import android.provider.OpenableColumns;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
-import java.io.File;
-import java.io.FileOutputStream;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.util.ArrayList;
-import java.util.List;
+import org.json.JSONArray;
 
 @CapacitorPlugin(name = "WyBuildShareTarget")
 public class WyBuildShareTargetPlugin extends Plugin {
-  private static final long MAX_FILE_BYTES = 50L * 1024 * 1024;
-
-  // The activity is singleTask: a share that arrives while the app is open comes through onNewIntent, and
-  // getIntent() would keep returning the intent the app was first started with.
-  @Override
-  protected void handleOnNewIntent(Intent intent) {
-    super.handleOnNewIntent(intent);
-    if (intent != null && getActivity() != null) getActivity().setIntent(intent);
-  }
-
   @PluginMethod public void getSharedContent(PluginCall call) {
-    final Activity activity = getActivity();
-    final Intent intent = activity == null ? null : activity.getIntent();
-    final JSObject result = new JSObject();
-    String action = intent == null || intent.getAction() == null ? "" : intent.getAction();
-    result.put("action", action);
-    if (intent == null || !(Intent.ACTION_SEND.equals(action) || Intent.ACTION_SEND_MULTIPLE.equals(action))) {
-      result.put("mimeType", "");
-      result.put("uris", new JSArray());
-      result.put("files", new JSArray());
-      call.resolve(result);
-      return;
-    }
+    Intent intent = getActivity().getIntent();
+    JSObject result = new JSObject();
+    if (intent == null) { result.put("action", ""); call.resolve(result); return; }
+    result.put("action", intent.getAction() == null ? "" : intent.getAction());
     result.put("mimeType", intent.getType() == null ? "" : intent.getType());
     String text = intent.getStringExtra(Intent.EXTRA_TEXT);
     if (text != null) result.put("text", text);
     String subject = intent.getStringExtra(Intent.EXTRA_SUBJECT);
     if (subject != null) result.put("subject", subject);
-    final List<Uri> streams = new ArrayList<>();
+    JSONArray uris = new JSONArray();
     Uri single = intent.getParcelableExtra(Intent.EXTRA_STREAM);
-    if (single != null) streams.add(single);
-    ClipData clip = intent.getClipData();
-    if (clip != null) {
-      for (int i = 0; i < clip.getItemCount() && streams.size() < 10; i++) {
-        Uri uri = clip.getItemAt(i).getUri();
-        if (uri != null && !streams.contains(uri)) streams.add(uri);
+    if (single != null) uris.put(single.toString());
+    if (intent.getClipData() != null) {
+      for (int i = 0; i < intent.getClipData().getItemCount(); i++) {
+        Uri uri = intent.getClipData().getItemAt(i).getUri();
+        if (uri != null && !uris.toString().contains(uri.toString())) uris.put(uri.toString());
       }
     }
-    JSArray uris = new JSArray();
-    for (Uri u : streams) uris.put(u.toString());
     result.put("uris", uris);
-    // Consume this share so resuming the app does not deliver the same content again.
-    activity.setIntent(new Intent(Intent.ACTION_MAIN));
-    // content:// URIs cannot be loaded by the WebView and lose their access grant later, so copy each shared
-    // file into the app cache and hand the page that path.
-    getBridge().execute(() -> {
-      JSArray files = new JSArray();
-      for (Uri u : streams) {
-        try { files.put(copyToCache(u)); } catch (Exception ignored) { /* skip an unreadable item */ }
-      }
-      result.put("files", files);
-      call.resolve(result);
-    });
-  }
-
-  private JSObject copyToCache(Uri uri) throws Exception {
-    String name = "shared";
-    try (Cursor c = getContext().getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
-      if (c != null && c.moveToFirst() && c.getString(0) != null) name = c.getString(0);
-    } catch (Exception ignored) { /* keep the default name */ }
-    name = name.replaceAll("[^A-Za-z0-9._-]", "_");
-    if (name.length() > 100) name = name.substring(name.length() - 100);
-    File dir = new File(getContext().getCacheDir(), "wybuild-shared");
-    if (!dir.isDirectory() && !dir.mkdirs()) throw new java.io.IOException("cache unavailable");
-    File[] old = dir.listFiles();
-    if (old != null) {
-      long cutoff = System.currentTimeMillis() - 24L * 3600 * 1000;
-      for (File f : old) if (f.lastModified() < cutoff) f.delete();
-    }
-    File out = new File(dir, System.nanoTime() + "-" + name);
-    long total = 0;
-    try (InputStream in = getContext().getContentResolver().openInputStream(uri); OutputStream os = new FileOutputStream(out)) {
-      if (in == null) throw new java.io.IOException("unreadable");
-      byte[] buffer = new byte[65536];
-      for (int n; (n = in.read(buffer)) > 0; ) {
-        total += n;
-        if (total > MAX_FILE_BYTES) throw new java.io.IOException("too large");
-        os.write(buffer, 0, n);
-      }
-    } catch (Exception e) {
-      out.delete();
-      throw e;
-    }
-    JSObject file = new JSObject();
-    file.put("path", Uri.fromFile(out).toString());
-    file.put("name", name);
-    file.put("mimeType", getContext().getContentResolver().getType(uri));
-    file.put("size", out.length());
-    return file;
+    call.resolve(result);
   }
 }
 ''', encoding='utf-8')
@@ -819,8 +741,6 @@ for main_activity in sorted([*java_root.rglob('MainActivity.java'), *java_root.r
 
 import android.Manifest;
 import android.content.Intent;
-import android.content.pm.PackageInfo;
-import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.provider.Settings;
 import android.os.Build;
@@ -880,20 +800,6 @@ public class WyBuildPermissionsPlugin extends Plugin {
     if ("mediaAudio".equals(alias)) return Manifest.permission.READ_MEDIA_AUDIO;
     return "";
   }
-  // A permission that is not in the manifest is denied by Android without any prompt, which looks like a bug in the
-  // page. Detect it and say what to change instead.
-  private boolean isDeclared(String permission) {
-    if (permission == null || permission.isEmpty()) return false;
-    try {
-      PackageInfo info = getContext().getPackageManager().getPackageInfo(getContext().getPackageName(), PackageManager.GET_PERMISSIONS);
-      if (info.requestedPermissions != null) for (String r : info.requestedPermissions) if (permission.equals(r)) return true;
-    } catch (Exception ignored) { /* treated as not declared */ }
-    return false;
-  }
-  private boolean isDeclaredFor(String alias) {
-    if ("location".equals(alias)) return isDeclared(Manifest.permission.ACCESS_FINE_LOCATION) || isDeclared(Manifest.permission.ACCESS_COARSE_LOCATION);
-    return isDeclared(permissionFor(alias));
-  }
   private String rationale(String feature) {
     if ("camera".equals(feature)) return "Allow camera access only when you choose to capture a photo or video.";
     if ("microphone".equals(feature)) return "Allow microphone access only when you start recording or voice capture.";
@@ -910,10 +816,7 @@ public class WyBuildPermissionsPlugin extends Plugin {
     boolean rationale = !permission.isEmpty() && getActivity().shouldShowRequestPermissionRationale(permission);
     JSObject out = new JSObject(); out.put("feature", feature); out.put("granted", state == PermissionState.GRANTED);
     out.put("state", state.toString().toLowerCase()); out.put("shouldShowRationale", rationale);
-    out.put("rationale", rationale(feature));
-    out.put("declared", isDeclaredFor(alias));
-    if ("location".equals(alias)) out.put("approximateGranted", getContext().checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED);
-    call.resolve(out);
+    out.put("rationale", rationale(feature)); call.resolve(out);
   }
   @PluginMethod public void check(PluginCall call) {
     String feature = call.getString("feature", ""); String alias = aliasFor(feature);
@@ -929,7 +832,6 @@ public class WyBuildPermissionsPlugin extends Plugin {
     if (("notifications".equals(alias) && Build.VERSION.SDK_INT < 33) || (("bluetoothConnect".equals(alias) || "bluetoothScan".equals(alias)) && Build.VERSION.SDK_INT < 31) || ((alias.startsWith("media")) && Build.VERSION.SDK_INT < 33)) {
       JSObject out = new JSObject(); out.put("feature", feature); out.put("granted", true); out.put("state", "granted"); out.put("shouldShowRationale", false); out.put("rationale", rationale(feature)); call.resolve(out); return;
     }
-    if (!isDeclaredFor(alias)) { call.reject("This build does not declare the Android permission for \"" + feature + "\". Turn it on under Android permissions in WyBuild and rebuild.", "PERMISSION_NOT_DECLARED"); return; }
     requestPermissionForAlias(alias, call, "permissionResult");
   }
   @PermissionCallback private void permissionResult(PluginCall call) {
@@ -1038,14 +940,8 @@ public class WyBuildMediaPlugin extends Plugin {
     if (name.length() > 100) name = name.substring(name.length() - 100);
     File dir = new File(getContext().getCacheDir(), "wybuild-picked");
     if (!dir.isDirectory() && !dir.mkdirs()) throw new java.io.IOException("cache unavailable");
-    File[] stale = dir.listFiles();
-    if (stale != null) {
-      long cutoff = System.currentTimeMillis() - 24L * 3600 * 1000;
-      for (File f : stale) if (f.lastModified() < cutoff) f.delete();
-    }
     File out = new File(dir, System.nanoTime() + "-" + name);
     try (InputStream in = getContext().getContentResolver().openInputStream(uri); OutputStream os = new FileOutputStream(out)) {
-      if (in == null) throw new java.io.IOException("unreadable");
       byte[] buffer = new byte[65536];
       for (int n; (n = in.read(buffer)) > 0; ) os.write(buffer, 0, n);
     }
