@@ -27,3 +27,12 @@ test('service worker retries a dropped asset download once', () => {
   assert.match(sw, /attempt < 2/);
   assert.match(sw, /wybuild-pwa-v4/);
 });
+
+const server = readFileSync('api/index.js', 'utf8');
+const kv = readFileSync('lib/kv.js', 'utf8');
+test('server: bare "fetch failed" becomes a retryable 502, and GitHub calls retry only when safe', () => {
+  assert.match(server, /code: 'UPSTREAM_UNREACHABLE'/);
+  assert.match(server, /return await fetchRetry\(url, \{/);
+  assert.match(server, /NEVER_SENT\.has\(code\)/);
+  assert.match(kv, /STORAGE_UNAVAILABLE/);
+});

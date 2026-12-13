@@ -375,6 +375,24 @@ const utcDay = (d = new Date()) => d.toISOString().slice(0, 10);
 
 /* --------------------------------- GitHub --------------------------------- */
 
+// Node's fetch throws a bare "TypeError: fetch failed" on connection resets/DNS hiccups. Retry those briefly so a
+// momentary blip between Vercel and GitHub does not surface as an error: always for reads, and for writes only when
+// the request provably never left (DNS/connect failures), so a dispatch or commit is never sent twice.
+const NEVER_SENT = new Set(['ENOTFOUND', 'ECONNREFUSED', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH', 'UND_ERR_CONNECT_TIMEOUT']);
+async function fetchRetry(url, init = {}, tries = 3) {
+  const verb = String(init.method || 'GET').toUpperCase();
+  const idempotent = verb === 'GET' || verb === 'HEAD';
+  for (let i = 0; ; i++) {
+    try { return await fetch(url, init); }
+    catch (e) {
+      const code = e?.cause?.code || e?.code;
+      const timedOut = e?.name === 'TimeoutError' || e?.name === 'AbortError';
+      if (timedOut || i >= tries - 1 || !(idempotent || NEVER_SENT.has(code))) throw e;
+      await new Promise((r) => setTimeout(r, 300 * 2 ** i + Math.floor(Math.random() * 150)));
+    }
+  }
+}
+
 async function gh(session, path, init = {}) {
   const url = path.startsWith('http') ? path : `https://api.github.com${path}`;
   // Small, idempotent calls get a hard timeout so one hung GitHub request cannot eat the whole
@@ -383,7 +401,7 @@ async function gh(session, path, init = {}) {
   const verb = String(init.method || 'GET').toUpperCase();
   const bounded = !init.signal && (((verb === 'GET' || verb === 'HEAD') && /\/(contents\/|actions\/secrets|actions\/workflows\/[^/?]+(\?|$))/.test(path)) || (verb === 'PUT' && /\/actions\/secrets\//.test(path)));
   try {
-    return await fetch(url, {
+    return await fetchRetry(url, {
       ...init,
       ...(bounded ? { signal: AbortSignal.timeout(Number(process.env.WB_GH_TIMEOUT_MS) || 12000) } : {}),
       headers: {
@@ -1643,7 +1661,7 @@ function signerState() {
   return { ok: true, repo };
 }
 function signerGh(path, init = {}) {
-  return fetch(`https://api.github.com${path}`, {
+  return fetchRetry(`https://api.github.com${path}`, {
     ...init,
     headers: {
       Authorization: `Bearer ${env('WB_SIGNER_TOKEN')}`,
@@ -1695,7 +1713,7 @@ async function ticketRunBinding(b) {
   if (!t || t.repo !== repo || used !== `${repo}:${runId}`) throw new HttpError(403, 'This build ticket is invalid, expired or belongs to another run.', 'NOT_AUTHORIZED');
   return { t, repo, runId };
 }
-const runTokenFetch = (token, path, init = {}) => fetch(`https://api.github.com${path}`, {
+const runTokenFetch = (token, path, init = {}) => fetchRetry(`https://api.github.com${path}`, {
   ...init,
   headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'wybuild' },
 });
@@ -3548,6 +3566,15 @@ export default async function handler(req, res) {
   } catch (e) {
     if (!(e instanceof HttpError)) console.error(e);
     if (res.headersSent) return res.end();
+    // A bare network failure from any upstream (GitHub, storage, Drive...) is a temporary 502, not an app crash.
+    if (!(e instanceof HttpError) && !e?.status && e?.name === 'TypeError' && /fetch failed|network|socket|ECONN|ENOTFOUND/i.test(String(e?.message || ''))) {
+      const code = e?.cause?.code || e?.code;
+      return send(res, 502, {
+        error: `A service WyBuild depends on could not be reached${code ? ` (${code})` : ''}.`,
+        code: 'UPSTREAM_UNREACHABLE',
+        hint: 'This is usually a brief network blip. Retry in a few seconds; if you were starting a build, open Builds and check before sending it again.',
+      });
+    }
     send(res, e.status || 500, {
       error: e instanceof HttpError ? e.message : `Unexpected server error: ${String(e?.message || e).slice(0, 200)}`,
       ...(e.code ? { code: e.code } : e instanceof HttpError ? {} : { code: 'INTERNAL' }),
