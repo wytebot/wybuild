@@ -21,7 +21,7 @@ const loaders = {
   ReleasesView: () => import('./components/releases/ReleasesView'),
   ErrorTelemetryView: () => import('./components/errors/ErrorTelemetryView'),
   DevToolsView: () => import('./components/tools/DevToolsView'),
-  DevStudioView: () => import('./components/DevStudioView'),
+  EnvironmentView: () => import('./components/environment/EnvironmentView'),
   PlansView: () => import('./components/billing/PlansView'),
   SettingsView: () => import('./components/settings/SettingsView'),
   HowItWorksView: () => import('./components/help/HowItWorksView'),
@@ -35,7 +35,7 @@ const BuildsView = lazy(() => loaders.BuildsView().then((m) => ({ default: m.Bui
 const ReleasesView = lazy(() => loaders.ReleasesView().then((m) => ({ default: m.ReleasesView })));
 const ErrorTelemetryView = lazy(() => loaders.ErrorTelemetryView().then((m) => ({ default: m.ErrorTelemetryView })));
 const DevToolsView = lazy(() => loaders.DevToolsView().then((m) => ({ default: m.DevToolsView })));
-const DevStudioView = lazy(() => loaders.DevStudioView().then((m) => ({ default: m.DevStudioView })));
+const EnvironmentView = lazy(() => loaders.EnvironmentView().then((m) => ({ default: m.EnvironmentView })));
 const PlansView = lazy(() => loaders.PlansView().then((m) => ({ default: m.PlansView })));
 const SettingsView = lazy(() => loaders.SettingsView().then((m) => ({ default: m.SettingsView })));
 const HowItWorksView = lazy(() => loaders.HowItWorksView().then((m) => ({ default: m.HowItWorksView })));
@@ -198,7 +198,7 @@ const MainLayout: React.FC = () => {
             {currentTab === 'releases' && <ReleasesView />}
             {currentTab === 'errors' && <ErrorTelemetryView />}
             {currentTab === 'tools' && <DevToolsView />}
-            {currentTab === 'devstudio' && <DevStudioView />}
+            {currentTab === 'environment' && <EnvironmentView />}
             {currentTab === 'plans' && <PlansView />}
             {currentTab === 'settings' && <SettingsView />}
             {currentTab === 'howitworks' && <HowItWorksView />}

@@ -14,6 +14,7 @@ const PAGES = [
   ['errors', 'Errors', 'build errors diagnostics telemetry'],
   ['tools', 'Free tools', 'free developer tools'],
   ['team', 'Team', 'team members access'],
+  ['environment', 'Environment', 'repository repo variables secrets env actions'],
   ['settings', 'Keystore', 'release signing keystore'],
   ['plans', 'Billing', 'billing plans daily monthly yearly price payment'],
   ['howitworks', 'How it works', 'help guide steps errors troubleshooting fix'],

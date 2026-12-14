@@ -1,6 +1,6 @@
 import React from 'react';
 import { useApp } from '../context/AppContext';
-import { Home, Terminal, Wrench, KeyRound, HardDrive, Server, X, Smartphone, LogOut, Rocket, Bug, FolderKanban, HelpCircle, Wallet } from 'lucide-react';
+import { Home, Terminal, Wrench, KeyRound, Braces, Server, X, Smartphone, LogOut, Rocket, Bug, FolderKanban, HelpCircle, Wallet } from 'lucide-react';
 
 interface SidebarProps { open: boolean; onClose: () => void; }
 
@@ -20,7 +20,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ open, onClose }) => {
     ['releases', 'Releases', Rocket],
     ['errors', 'Errors', Bug],
     ['tools', 'Free tools', Wrench],
-    ['devstudio', 'Dev Studio', HardDrive],
+    ['environment', 'Environment', Braces],
     ['settings', 'Keystore', KeyRound],
     ['plans', 'Billing', Wallet],
     ['howitworks', 'How it works', HelpCircle],
