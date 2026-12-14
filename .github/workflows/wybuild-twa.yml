@@ -1,4 +1,5 @@
-# wybuild-twa-workflow-version: 58
+# wybuild-twa-workflow-version: 59
+# v59: Robust emulator ADB readiness, reconnect and transient install retries.
 # v58: Native FCM build-finished notifications with authenticated workflow callback and log deep links.
 # v57: API 36 auto-alignment, bundletool AAB validation, API 35 smoke test, strict APK signature checks.
 # v54: Kotlin MainActivity support for WyBuild-generated Capacitor plugins; retains committed native Android projects.
