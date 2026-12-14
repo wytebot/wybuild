@@ -163,6 +163,13 @@ async function requestNow<T>(path: string, init: RequestInit = {}): Promise<T> {
 const post = <T,>(path: string, body: unknown) => request<T>(path, { method: 'POST', body: JSON.stringify(body) });
 const enc = encodeURIComponent;
 
+export type RepoEnvKind = 'variable' | 'secret';
+export interface RepoEnv {
+  variables: { name: string; value: string; updatedAt: string }[];
+  /** GitHub never returns secret values. `managed` = owned by the Keystore page */
+  secrets: { name: string; updatedAt: string; managed: boolean }[];
+}
+
 export interface TwaInspection {
   detected: Partial<Pick<TwaConfig, 'webUrl' | 'webManifestUrl' | 'name' | 'launcherName' | 'themeColor' | 'backgroundColor' | 'startUrl' | 'display' | 'orientation' | 'iconUrl' | 'maskableIconUrl' | 'monochromeIconUrl' | 'packageId' | 'additionalTrustedOrigins' | 'shortcuts'>>;
   compatReport?: { version: number; summary: { status: 'red' | 'amber' | 'green'; blocking: number; warnings: number; filesScanned: number }; findings: Array<{ id: string; level: 'blocking' | 'warning'; file: string; line: number; message: string }>; note?: string };
@@ -288,6 +295,11 @@ export const api = {
   saveKeystore: (body: { repo: string; name: string; alias: string; storePassword: string; keyPassword: string; fileBase64: string }) =>
     post<{ ok: true }>('keystore', body),
   deleteKeystore: (repo: string) => request<{ ok: true }>(`keystore?repo=${enc(repo)}`, { method: 'DELETE' }),
+  repoEnv: (repo: string) => request<RepoEnv>(`env?repo=${enc(repo)}`),
+  saveRepoEnv: (kind: RepoEnvKind, body: { repo: string; name: string; value: string; create: boolean }) =>
+    post<{ ok: true }>(`env/${kind}`, body),
+  deleteRepoEnv: (kind: RepoEnvKind, repo: string, name: string) =>
+    request<{ ok: true }>(`env/${kind}?repo=${enc(repo)}&name=${enc(name)}`, { method: 'DELETE' }),
   billingConfig: () => request<{ encryptionKey: string; currency: string; pricing: Record<BillingCycle, number>; pricingNgn?: Record<BillingCycle, number> }>('billing/config'),
   checkout: (body: {
     cycle: BillingCycle;
