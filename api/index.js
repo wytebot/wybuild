@@ -432,7 +432,7 @@ async function gh(session, path, init = {}) {
   // serverless budget (Vercel then returns a non-JSON 504). Dispatches, commits and artifact
   // downloads are excluded: they may succeed after the client gave up, and downloads are large.
   const verb = String(init.method || 'GET').toUpperCase();
-  const bounded = !init.signal && (((verb === 'GET' || verb === 'HEAD') && (/^\/user(?:\?|$)/.test(path) || /\/(contents\/|actions\/secrets|actions\/workflows\/[^/?]+(\?|$))/.test(path))) || (verb === 'PUT' && /\/actions\/secrets\//.test(path)));
+  const bounded = !init.signal && (((verb === 'GET' || verb === 'HEAD') && (/^\/user(?:\?|$)/.test(path) || /\/(contents\/|actions\/secrets|actions\/variables|actions\/workflows\/[^/?]+(\?|$))/.test(path))) || (verb === 'PUT' && /\/actions\/secrets\//.test(path)));
   try {
     return await fetchRetry(url, {
       ...init,
@@ -2381,6 +2381,39 @@ async function analyzeRepoCompatibility(session, repo, branch) {
   return analyzeCompatibility(files.filter(Boolean));
 }
 
+/* ----------------------- repository variables & secrets ---------------------- */
+const ENV_MAX_BYTES = 48 * 1024; // GitHub's limit for one variable or secret
+
+function checkEnvName(value) {
+  const name = String(value || '').trim().toUpperCase(); // GitHub treats names as case-insensitive
+  if (!/^[A-Z_][A-Z0-9_]{0,254}$/.test(name) || name.startsWith('GITHUB_')) {
+    throw new HttpError(400, 'Use letters, numbers and underscores. A name cannot start with a number or with GITHUB_.', 'BAD_ENV_NAME');
+  }
+  return name;
+}
+
+function checkEnvValue(value) {
+  if (typeof value !== 'string' || !value.length) throw new HttpError(400, 'Enter a value.', 'BAD_ENV_VALUE');
+  if (Buffer.byteLength(value, 'utf8') > ENV_MAX_BYTES) throw new HttpError(400, 'The value is larger than GitHub\'s 48 KB limit.', 'BAD_ENV_VALUE');
+  return value;
+}
+
+// The signing secrets belong to the Keystore page, which keeps its own records about them.
+function checkNotKeystoreSecret(name) {
+  if (SECRET_NAMES.includes(name)) throw new HttpError(409, `${name} is managed on the Keystore page.`, 'MANAGED_SECRET');
+}
+
+async function listRepoEnv(session, repo, kind, perPage) {
+  const items = [];
+  for (let page = 1; page <= 20; page++) {
+    const data = await ghJson(session, `/repos/${repo}/actions/${kind}?per_page=${perPage}&page=${page}`, undefined, `reading the Actions ${kind} of ${repo}`);
+    const part = data[kind] || [];
+    items.push(...part);
+    if (part.length < perPage || items.length >= Number(data.total_count || 0)) break;
+  }
+  return items;
+}
+
 /* --------------------------------- routes --------------------------------- */
 
 async function route(req, res, path, query) {
@@ -3564,6 +3597,66 @@ async function route(req, res, path, query) {
     if (signerState().ok) { await removeDefaultKeystore(session, repo); return send(res, 200, { ok: true, signing: 'default' }); } // remote signing: drop the repo's own key, builds are then signed by WyBuild
     await installDefaultKeystore(session, repo, st);
     return send(res, 200, { ok: true, signing: 'default' });
+  }
+
+  if (path === 'env' && m === 'GET') {
+    const repo = checkRepo(query.repo);
+    const [variables, secrets] = await Promise.all([
+      listRepoEnv(session, repo, 'variables', 30), // GitHub caps variables at 30 per page
+      listRepoEnv(session, repo, 'secrets', 100),
+    ]);
+    return send(res, 200, {
+      variables: variables.map((v) => ({ name: v.name, value: v.value, updatedAt: v.updated_at })),
+      secrets: secrets.map((s) => ({ name: s.name, updatedAt: s.updated_at, managed: SECRET_NAMES.includes(s.name) })),
+    });
+  }
+
+  if (path === 'env/variable' && post) {
+    const body = bodyOf(req);
+    const repo = checkRepo(body.repo);
+    const name = checkEnvName(body.name);
+    const value = checkEnvValue(body.value);
+    const create = body.create === true;
+    const r = await gh(session, `/repos/${repo}/actions/variables${create ? '' : `/${name}`}`, {
+      method: create ? 'POST' : 'PATCH',
+      body: JSON.stringify({ name, value }),
+    });
+    if (r.status === 409) throw new HttpError(409, `A variable named ${name} already exists. Edit it instead.`, 'ENV_EXISTS');
+    if (!r.ok) {
+      const d = describeGithubFailure(r, await r.json().catch(() => ({})), `saving ${name} in ${repo}`, `${create ? 'POST' : 'PATCH'} /repos/${repo}/actions/variables`);
+      throw new HttpError(d.http, d.message, d.code, { hint: d.hint, details: d.details });
+    }
+    return send(res, 200, { ok: true });
+  }
+
+  if (path === 'env/secret' && post) {
+    const body = bodyOf(req);
+    const repo = checkRepo(body.repo);
+    const name = checkEnvName(body.name);
+    checkNotKeystoreSecret(name);
+    const value = checkEnvValue(body.value);
+    if (body.create === true) {
+      // GitHub's secret write is an upsert, so check first: "Add" must never overwrite silently.
+      const existing = await gh(session, `/repos/${repo}/actions/secrets/${name}`);
+      if (existing.ok) throw new HttpError(409, `A secret named ${name} already exists. Use Replace value instead.`, 'ENV_EXISTS');
+      if (existing.status !== 404) throw new HttpError(502, `Could not check whether ${name} already exists (GitHub ${existing.status}). Nothing was saved.`, 'SECRET_CHECK_FAILED');
+    }
+    const pub = await ghJson(session, `/repos/${repo}/actions/secrets/public-key`, undefined, `reading the Actions secret key of ${repo}`);
+    await putSecret(session, repo, pub, name, value);
+    return send(res, 200, { ok: true });
+  }
+
+  if ((path === 'env/variable' || path === 'env/secret') && m === 'DELETE') {
+    const repo = checkRepo(query.repo);
+    const name = checkEnvName(query.name);
+    const kind = path === 'env/secret' ? 'secrets' : 'variables';
+    if (kind === 'secrets') checkNotKeystoreSecret(name);
+    const r = await gh(session, `/repos/${repo}/actions/${kind}/${name}`, { method: 'DELETE' });
+    if (!r.ok && r.status !== 404) {
+      const d = describeGithubFailure(r, await r.json().catch(() => ({})), `deleting ${name} from ${repo}`, `DELETE /repos/${repo}/actions/${kind}`);
+      throw new HttpError(d.http, d.message, d.code, { hint: d.hint, details: d.details });
+    }
+    return send(res, 200, { ok: true });
   }
 
   if (path === 'keystore' && m === 'GET') {
