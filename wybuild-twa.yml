@@ -1,4 +1,4 @@
-# wybuild-twa-workflow-version: 57
+# wybuild-twa-workflow-version: 59
 # v57: API 36 auto-alignment, bundletool AAB validation, API 35 smoke test, strict APK signature checks.
 # v54: Kotlin MainActivity support for WyBuild-generated Capacitor plugins; retains committed native Android projects.
 # v53: Committed android/ projects with native NDK/CMake code (DFox Oboe engine): merge capacitor.config.ts, install NDK/CMake, verify the .so is in the APK.
