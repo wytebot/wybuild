@@ -1,0 +1,126 @@
+# wybuild-native-workflow-version: 2
+# Native (Kotlin + Jetpack Compose) app build. No WebView. Installed into the user's repository by WyBuild.
+name: WyBuild native app
+
+on:
+  workflow_dispatch:
+    inputs:
+      spec:
+        description: JSON app specification written by WyBuild
+        required: true
+        type: string
+      wb_ticket:
+        description: One-time build ticket issued by WyBuild. Runs started from the GitHub Actions tab have none and are refused.
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wybuild-native-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      TEMPLATE_REPO: ${{ vars.WB_NATIVE_TEMPLATE_REPO || 'wytebot/wybuild-native-template' }}
+    steps:
+      - name: Authorize with WyBuild
+        # Builds must be started from the WyBuild app: it checks the plan and quota, then hands this run a
+        # one-time ticket. Running the workflow by hand from the Actions tab has no ticket and stops here.
+        env:
+          WB_APP_URL: "__WYBUILD_APP_URL__"
+          WB_TICKET: ${{ inputs.wb_ticket }}
+        run: |
+          set -uo pipefail
+          case "$WB_APP_URL" in
+            https://*) ;;
+            *) echo "::error::This workflow was not installed by WyBuild (missing app URL). Open WyBuild and choose Native app > Update workflow."; exit 1 ;;
+          esac
+          jq -n --arg t "$WB_TICKET" --arg repo "$GITHUB_REPOSITORY" --arg run "$GITHUB_RUN_ID" --arg att "$GITHUB_RUN_ATTEMPT" --arg ev "$GITHUB_EVENT_NAME" \
+            '{ticket:$t, repo:$repo, runId:$run, runAttempt:$att, event:$ev}' > "$RUNNER_TEMP/wb-auth.json"
+          CODE="$(curl -sS --retry 3 --retry-delay 3 --retry-all-errors -m 30 -o "$RUNNER_TEMP/wb-auth-resp.json" -w '%{http_code}' \
+            -H 'Content-Type: application/json' --data @"$RUNNER_TEMP/wb-auth.json" "${WB_APP_URL%/}/api/build/authorize" || echo 000)"
+          if [ "$CODE" != "200" ]; then
+            MSG="$(jq -r '.error // empty' "$RUNNER_TEMP/wb-auth-resp.json" 2>/dev/null || true)"
+            echo "::error::WyBuild did not authorize this build (HTTP $CODE). ${MSG:-Start builds from the WyBuild app, not from the GitHub Actions tab.}"
+            exit 1
+          fi
+          echo "WyBuild authorized this build."
+
+      - name: Fetch the native template
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.TEMPLATE_REPO }}
+          path: template
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Android SDK components
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "platform-tools"
+
+      - name: Generate the app from the specification
+        run: |
+          # Read from the event file: an env value or an inline expression would be printed in the log.
+          jq -r '.inputs.spec' "$GITHUB_EVENT_PATH" > spec.json
+          python3 template/tools/generate.py spec.json native-app
+
+      - name: Install Gradle and create the wrapper
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Generate Gradle wrapper
+        working-directory: native-app
+        run: gradle wrapper --gradle-version 8.11.1 --no-daemon
+
+      - name: Unit tests and lint
+        working-directory: native-app
+        run: |
+          ./gradlew :app:testReleaseUnitTest :app:lintRelease --no-daemon
+
+      - name: Build release APK and AAB (unsigned)
+        working-directory: native-app
+        run: |
+          ./gradlew :app:assembleRelease :app:bundleRelease --no-daemon
+          mkdir -p ../.wybuild-out
+          cp app/build/outputs/apk/release/app-release-unsigned.apk ../.wybuild-out/app-release.apk
+          cp app/build/outputs/bundle/release/app-release.aab ../.wybuild-out/app-release.aab
+
+      - name: Check APK alignment, target SDK and AAB
+        run: |
+          BT="$ANDROID_HOME/build-tools/36.0.0"
+          "$BT/zipalign" -c -P 16 -v 4 .wybuild-out/app-release.apk
+          "$BT/aapt2" dump badging .wybuild-out/app-release.apk | grep -q "targetSdkVersion:'36'" \
+            || { echo "::error::APK does not target API 36"; exit 1; }
+          curl -fsSL -o bundletool.jar https://github.com/google/bundletool/releases/download/1.17.2/bundletool-all-1.17.2.jar
+          java -jar bundletool.jar validate --bundle=.wybuild-out/app-release.aab
+          python3 template/scripts/android-quality-gates.py .wybuild-out/app-release.apk 36 false
+          python3 template/scripts/android-quality-gates.py --aab .wybuild-out/app-release.aab false
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wb-native-apk
+          path: .wybuild-out/app-release.apk
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wb-native-aab
+          path: .wybuild-out/app-release.aab
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wb-native-reports
+          path: native-app/app/build/reports/lint-results-release.*
+          if-no-files-found: ignore
