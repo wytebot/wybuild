@@ -625,8 +625,7 @@ if 'deeplinks' in (config.get('nativeFeatures') or []) and manifest.exists():
 # Custom-scheme return path for OAuth/billing Custom Tab handoffs. PKCE is mandatory.
 if manifest.exists():
     package_id = str(config.get('packageId') or '').lower()
-    # The sign-in return scheme is the app's own package id, so the app and the manifest always agree.
-    default_scheme = package_id
+    default_scheme = 'wybuild' if package_id in ('app.wybuildblack.vercel', 'app.wybuildapk.vercel', 'app.wybuild.vercel') else package_id.replace('.', '-')
     scheme = str(config.get('returnScheme') or default_scheme).lower()
     blocked = {'http','https','javascript','data','file','content','intent','about','chrome','android','ftp','mailto','tel','sms','market','blob','capacitor'}
     if not re.fullmatch(r'[a-z][a-z0-9+.-]{1,30}', scheme) or scheme in blocked:
