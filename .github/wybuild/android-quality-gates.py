@@ -282,6 +282,10 @@ PERMISSION_CATALOGUE = {
  'READ_MEDIA_IMAGES': {'minSdk':33,'maxSdk':None,'runtime':True,'feature':'media image library','playPolicy':'Prefer Android photo picker for one-off selection.'},
  'READ_MEDIA_VIDEO': {'minSdk':33,'maxSdk':None,'runtime':True,'feature':'media video library','playPolicy':'Prefer Android photo picker for one-off selection.'},
  'READ_MEDIA_AUDIO': {'minSdk':33,'maxSdk':None,'runtime':True,'feature':'media audio library','playPolicy':'Avoid broad media access when SAF or picker suffices.'},
+ 'VIBRATE': {'minSdk':1,'maxSdk':None,'runtime':False,'feature':'vibration / haptics','playPolicy':'Normal install-time permission; use only for clear user feedback.'},
+ 'USE_BIOMETRIC': {'minSdk':28,'maxSdk':None,'runtime':False,'feature':'biometric authentication','playPolicy':'Local authentication only; explain the protected content.'},
+ 'NEARBY_WIFI_DEVICES': {'minSdk':33,'maxSdk':None,'runtime':True,'feature':'nearby Wi-Fi device discovery','playPolicy':'Request only when a nearby Wi-Fi device feature is user-facing.'},
+ 'MODIFY_AUDIO_SETTINGS': {'minSdk':1,'maxSdk':None,'runtime':False,'feature':'audio routing/settings','playPolicy':'Use only for explicit audio routing or processing features.'},
  'INTERNET': {'minSdk':1,'maxSdk':None,'runtime':False,'feature':'network access','playPolicy':'Install-time permission.'},
  'ACCESS_NETWORK_STATE': {'minSdk':1,'maxSdk':None,'runtime':False,'feature':'connectivity status','playPolicy':'Install-time permission.'},
 }
@@ -313,7 +317,7 @@ if apk and apk.exists():
         perm_file = OUT / 'apk-permissions.txt'
         packaged_permissions = sorted(set(re.findall(r"uses-permission:\s*name='([^']+)'", perm_file.read_text(errors='replace')))) if perm_file.exists() else []
         approved = {'android.permission.INTERNET','android.permission.ACCESS_NETWORK_STATE','android.permission.VIBRATE','android.permission.WAKE_LOCK','android.permission.RECEIVE_BOOT_COMPLETED','android.permission.FOREGROUND_SERVICE'}
-        approved.update(p if p.startswith('android.permission.') else 'android.permission.' + p for p in selected_permissions)
+        approved.update(p if '.' in p else 'android.permission.' + p for p in selected_permissions)
         feature_permission_allow = {
           'camera': {'android.permission.CAMERA'}, 'microphone': {'android.permission.RECORD_AUDIO'},
           'location': {'android.permission.ACCESS_FINE_LOCATION','android.permission.ACCESS_COARSE_LOCATION'},
@@ -321,6 +325,12 @@ if apk and apk.exists():
           'push': {'android.permission.POST_NOTIFICATIONS','android.permission.RECEIVE_BOOT_COMPLETED','android.permission.WAKE_LOCK'},
           'biometric': {'android.permission.USE_BIOMETRIC'}, 'bluetooth': {'android.permission.BLUETOOTH','android.permission.BLUETOOTH_ADMIN','android.permission.BLUETOOTH_CONNECT','android.permission.BLUETOOTH_SCAN'},
           'contacts': {'android.permission.READ_CONTACTS'}, 'calendar': {'android.permission.READ_CALENDAR'},
+          # Opt-in native features whose permissions capacitor-finalize.py / plugin manifests declare.
+          'reminders': {'android.permission.POST_NOTIFICATIONS','android.permission.VIBRATE','android.permission.RECEIVE_BOOT_COMPLETED'},
+          'localnotifications': {'android.permission.POST_NOTIFICATIONS','android.permission.VIBRATE','android.permission.RECEIVE_BOOT_COMPLETED'},
+          'playbilling': {'com.android.vending.BILLING'},
+          'networkstatus': {'android.permission.ACCESS_NETWORK_STATE'},
+          'haptics': {'android.permission.VIBRATE'},
         }
         for feature in selected_features: approved.update(feature_permission_allow.get(feature, set()))
         for permission in sorted(set(packaged_permissions) - approved):
