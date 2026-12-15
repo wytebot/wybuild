@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "generatedAt": "2026-12-15T14:05:51.679Z",
+  "summary": {
+    "status": "green",
+    "blocking": 0,
+    "warnings": 0,
+    "filesScanned": 66
+  },
+  "findings": []
+}
