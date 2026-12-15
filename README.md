@@ -42,3 +42,4 @@ Native GitHub sign-in uses a Custom Tab and a single-use 120-second PKCE-bound h
 
 The v55 workflow adds per-project Gradle/R8/ABI options, explicit manifest hardening, a feature-scoped runtime permission plugin, all-library ELF/16 KB checks, available Gradle/source quality gates, optional debug output, and an API 34 emulator smoke test. Provider integrations and Play policy checks remain configuration- and project-dependent; see the integration status document before treating a toggle as production-ready.
 - [v55 implementation and verification status](IMPLEMENTATION-STATUS-v55.md)
+- [Native alignment audit (v60): engines, features, permissions, integrations](NATIVE-ALIGNMENT-AUDIT.md)

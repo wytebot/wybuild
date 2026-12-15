@@ -11,7 +11,11 @@ Set these four variables in the WyBuild Vercel project and redeploy:
 - `WB_KEY_ALIAS` — case-sensitive alias.
 - `WB_KEY_PASSWORD` — key password (may be the same as the keystore password).
 
-WyBuild uses the authenticated GitHub session to write these as repository Actions secrets. The signed build workflow consumes them directly. The user must have sufficient repository permissions to manage Actions secrets, and the repository must allow GitHub Actions.
+WyBuild uses the authenticated GitHub session to write these as repository Actions secrets. The Capacitor/TWA and Native Android release workflows consume them from the target repository's encrypted Actions secrets. Native Android builds are blocked before quota reservation if a valid release key is unavailable. The user must have sufficient repository permissions to manage Actions secrets, and the repository must allow GitHub Actions.
+
+## Native Android release behavior
+
+The Native Android workflow signs APKs with `apksigner` (v1/v2/v3) and App Bundles with `jarsigner`, verifies both signatures, validates the AAB with bundletool, and runs an API 35 x86_64 emulator install/launch smoke test before uploading the signed artifacts. Unsigned native APK/AAB files are not published as build artifacts.
 
 ## Every-build behavior
 
