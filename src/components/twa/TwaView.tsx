@@ -30,28 +30,23 @@ const FEATURES = [
   { id: 'biometricpermission', label: 'Biometric hardware', hint: 'Declare biometric hardware support for a real biometric feature', permission: 'USE_BIOMETRIC', playPolicy: 'Use for local authentication only; explain the protected action.' },
 ] as const;
 
-// Native bridge (standalone app shell). ALWAYS = in every build, no permission needed. OPT_IN = adds a permission or manifest entry, so it is off until ticked.
-const NATIVE_ALWAYS = [
-  { id: 'clipboard', label: 'Clipboard', hint: 'Copy and paste through Android' },
-  { id: 'haptics', label: 'Haptic feedback', hint: 'Tick, click, success and error vibrations (no permission)' },
-  { id: 'deviceinfo', label: 'Device & network info', hint: 'Model, Android version, dark mode, live online/offline events' },
-  { id: 'lifecycle', label: 'App lifecycle events', hint: 'Know when the app goes to the background or returns' },
-  { id: 'keepawake', label: 'Keep screen awake', hint: 'For timers, readers and navigation screens' },
-  { id: 'orientation', label: 'Orientation lock', hint: 'Lock portrait or landscape from a page' },
-  { id: 'securescreen', label: 'Secure screen', hint: 'Block screenshots and the recents preview on private pages' },
-  { id: 'savefile', label: 'Save files', hint: 'Write generated files and blobs into Downloads' },
-  { id: 'speech', label: 'Voice input & read aloud', hint: 'System speech recognition and text-to-speech' },
-  { id: 'contacts', label: 'Contact picker', hint: 'The user taps one contact; no contacts permission' },
-  { id: 'calendar', label: 'Add to calendar', hint: "Opens the phone's calendar with the event filled in" },
-  { id: 'shortcuts', label: 'Launcher shortcuts', hint: 'Long-press the app icon to jump to pages you choose' },
-  { id: 'rate', label: 'Rate app & settings', hint: 'Open the store listing or Android app settings' },
+// Tools that only ever existed in the retired URL-only WebView shell (twa-native.py / WyBuildActivity). The workflow no longer
+// builds that shell, and window.WyBuildNative (Capacitor) has no implementation of these, so they are listed as NOT available
+// rather than advertised as "in every build". Implement them as a Capacitor plugin in capacitor-finalize.py before moving any back.
+const NATIVE_NOT_IN_CAPACITOR = [
+  { id: 'keepawake', label: 'Keep screen awake', hint: 'No native bridge is provided.' },
+  { id: 'securescreen', label: 'Secure screen', hint: 'Screenshot blocking (FLAG_SECURE) is not provided.' },
+  { id: 'speech', label: 'Voice input & read aloud', hint: 'No native bridge is provided.' },
+  { id: 'calendar', label: 'Add to calendar', hint: 'No native add-event bridge is provided.' },
+  { id: 'shortcuts', label: 'Launcher shortcuts', hint: 'Dynamic app-icon shortcuts are not generated.' },
+  { id: 'rate', label: 'Rate app', hint: 'No store-listing bridge is provided. Android app settings can be opened with WyBuildNative.permissions.openSettings().' },
 ] as const;
 
 const CAPACITOR_NATIVE = [
   'Camera/photo picker', 'Geolocation', 'Local notifications', 'Firebase sign-in (provider setup required)',
   'Remote push registration (FCM setup required)', 'Biometric authentication', 'Clipboard', 'Device and battery info',
-  'Filesystem and downloads (app-private Documents by default)', 'Haptics', 'Network status/events', 'Share out',
-  'Pull to refresh and edge swipe back (opt-in; your site enables them)', 'Open browser', 'Status bar', 'Screen orientation', 'Preferences storage', 'Keyboard control', 'Action sheets and alerts',
+  'Filesystem, save files and downloads (app-private Documents by default)', 'Contact picker (no permission)', 'System photo picker (no permission)', 'App lifecycle and back-button events', 'Haptics', 'Network status/events', 'Share out',
+  'Pull to refresh and edge swipe back (opt-in; enabled automatically when ticked)', 'Open browser', 'Status bar', 'Screen orientation', 'Preferences storage', 'Keyboard control', 'Action sheets and alerts',
 ] as const;
 
 const NATIVE_OPT_IN = [
@@ -73,7 +68,7 @@ const NATIVE_OPT_IN = [
   { id: 'localnotifications', label: 'Scheduled Local Notifications', hint: 'Works automatically: your site’s standard Notification API posts Android notifications (permission is requested by Notification.requestPermission()).' },
 ] as const;
 
-const CAPACITOR_ONLY_NATIVE_FEATURES = new Set(['downloads','googleauth','push','pulltorefresh','swipeback','shareout','fileaccess','networkstatus','deviceinfo','haptics','deeplinks','localnotifications','playbilling']);
+const CAPACITOR_ONLY_NATIVE_FEATURES = new Set(['downloads','biometric','sharetarget','reminders','googleauth','push','pulltorefresh','swipeback','shareout','fileaccess','networkstatus','deviceinfo','haptics','deeplinks','localnotifications','playbilling']);
 const CAPACITOR_ONLY_INTEGRATIONS = new Set(['contacts','native_downloads','native_camera','native_share','notifications_local','push_notifications','device_info','network_status','haptics','clipboard']);
 function nativeFeatureCompatibility(id: string, shell: string, nativeBuild?: RepoInspection['nativeBuild']) {
   if (shell === 'twa') return { ok: false, label: 'INCOMPATIBLE WITH TWA', reason: 'Trusted Web Activity does not expose the WyBuild native bridge. Switch to Standard / standalone.' };
@@ -99,11 +94,6 @@ const SCREEN_MODES = [
   { id: 'standalone', label: 'Standard', hint: 'Status and navigation bars stay visible' },
   { id: 'fullscreen', label: 'Fullscreen', hint: 'Hides the status and navigation bars; swipe from an edge to peek at them' },
   { id: 'fullscreen-sticky', label: 'Sticky fullscreen', hint: 'Bars stay hidden and re-hide on their own after a peek (games, readers, video)' },
-] as const;
-
-const SHELLS = [
-  { id: 'standalone', label: 'Capacitor / native app (recommended)', hint: 'Buildable source repositories use Capacitor + Android Gradle and bundled native plugins. URL-only sites use WyBuild’s native WebView shell.' },
-  { id: 'twa', label: 'Trusted Web Activity', hint: "Use the Chrome-rendered site shell. Requires assetlinks.json for a fullscreen experience; native Capacitor plugins are not bundled into this mode." },
 ] as const;
 
 const input = 'w-full h-11 bg-[#050707] border border-white/[.08] rounded-lg px-3 text-white focus:border-emerald-400/50 focus:outline-none';
@@ -216,6 +206,7 @@ export const TwaView: React.FC = () => {
     const r = repoFromUrl(p.repoUrl) || '';
     inspectedUrl.current = p.twa.webUrl;
     replaceCfg({ ...EMPTY, ...p.twa, fallbackType: 'customtabs' });
+    setBuildMode(p.twa.shell === 'twa' ? 'twa' : 'capacitor');
     if (r) selectRepo(r);
     setEditingId(p.id);
     setInspection(null);
@@ -338,7 +329,7 @@ export const TwaView: React.FC = () => {
     finally { setApiIntegrationBusy(false); }
   };
 
-  const reset = () => { replaceCfg(EMPTY); setInspection(null); setEditingId(null); setError(''); setNeedKey(false); inspectedUrl.current = ''; };
+  const reset = () => { replaceCfg(EMPTY); setBuildMode('capacitor'); setInspection(null); setEditingId(null); setError(''); setNeedKey(false); inspectedUrl.current = ''; };
 
   const chip = (ok: boolean, good: string, todo: string) => <span className={`px-2.5 py-1 rounded-full border ${ok ? 'border-emerald-400/20 text-emerald-300' : 'border-amber-400/20 text-amber-300'}`}>{ok ? good : todo}</span>;
   const pushable = repos.filter(r => r.canPush);
@@ -347,36 +338,45 @@ export const TwaView: React.FC = () => {
 
   const [nativeOn, setNativeOn] = useState(false);
   const [nativePaused, setNativePaused] = useState(false);
-  const [buildMode, setBuildMode] = useState<'web' | 'native'>('web');
+  const [buildMode, setBuildMode] = useState<'capacitor' | 'twa' | 'native'>('capacitor');
   useEffect(() => {
     api.me().then(r => { setNativeOn(!!r.nativeBuilds); setNativePaused(!!r.nativeMaintenance); }).catch(() => setNativeOn(false));
   }, []);
 
   const nativeTab = nativeOn || nativePaused;
-  const modeToggle = nativeTab ? (
-    <div role="tablist" aria-label="Build type" className="grid grid-cols-2 gap-2">
-      <button type="button" role="tab" aria-selected={buildMode === 'web'} onClick={() => setBuildMode('web')}
-        className={`h-10 rounded-lg border text-sm font-semibold ${buildMode === 'web' ? 'border-emerald-400 bg-emerald-400/10 text-emerald-200' : 'border-white/10 text-slate-400'}`}>
-        Web → Android
+  const chooseBuildMode = (mode: 'capacitor' | 'twa' | 'native') => {
+    setBuildMode(mode);
+    if (mode === 'capacitor') set('shell', 'standalone');
+    if (mode === 'twa') { set('shell', 'twa'); set('nativeFeatures', []); }
+  };
+  const modeToggle = (
+    <div role="tablist" aria-label="Android build workflow" className={`grid ${nativeTab ? 'grid-cols-3' : 'grid-cols-2'} gap-2`}>
+      <button type="button" role="tab" aria-selected={buildMode === 'capacitor'} onClick={() => chooseBuildMode('capacitor')}
+        className={`min-h-14 rounded-lg border px-2 py-2 text-left ${buildMode === 'capacitor' ? 'border-emerald-400 bg-emerald-400/10 text-emerald-200' : 'border-white/10 text-slate-400'}`}>
+        <span className="block text-sm font-semibold">Capacitor</span><span className="block text-[10px] opacity-70">Web source + native plugins</span>
       </button>
-      <button type="button" role="tab" aria-selected={buildMode === 'native'} onClick={() => setBuildMode('native')}
-        className={`h-10 rounded-lg border text-sm font-semibold ${buildMode === 'native' ? 'border-emerald-400 bg-emerald-400/10 text-emerald-200' : 'border-white/10 text-slate-400'}`}>
-        Native (no WebView)
+      <button type="button" role="tab" aria-selected={buildMode === 'twa'} onClick={() => chooseBuildMode('twa')}
+        className={`min-h-14 rounded-lg border px-2 py-2 text-left ${buildMode === 'twa' ? 'border-emerald-400 bg-emerald-400/10 text-emerald-200' : 'border-white/10 text-slate-400'}`}>
+        <span className="block text-sm font-semibold">TWA</span><span className="block text-[10px] opacity-70">Chrome Trusted Web Activity</span>
       </button>
+      {nativeTab && <button type="button" role="tab" aria-selected={buildMode === 'native'} onClick={() => chooseBuildMode('native')}
+        className={`min-h-14 rounded-lg border px-2 py-2 text-left ${buildMode === 'native' ? 'border-emerald-400 bg-emerald-400/10 text-emerald-200' : 'border-white/10 text-slate-400'}`}>
+        <span className="block text-sm font-semibold">Native Android</span><span className="block text-[10px] opacity-70">Existing web repo → signed APK/AAB</span>
+      </button>}
     </div>
-  ) : null;
+  );
 
-  if (nativeTab && buildMode === 'native') {
+  if (buildMode === 'native' && nativeTab) {
     return <div className="max-w-4xl mx-auto p-3 sm:p-6 space-y-4 text-xs">
       <header>
-        <div className="flex items-center gap-2"><Smartphone className="w-5 h-5 text-emerald-300"/><h1 className="text-xl font-bold text-white">Native Android app</h1></div>
-        <p className="text-slate-500 mt-1">Builds a Kotlin and Jetpack Compose app with no WebView. Pick the repository in Web → Android first, then build here.</p>
+        <div className="flex items-center gap-2"><Smartphone className="w-5 h-5 text-emerald-300"/><h1 className="text-xl font-bold text-white">Web project to Android</h1></div>
+        <p className="text-slate-500 mt-1">Builds your existing static web app and packages it in an Android application shell. No Kotlin screens or web-code rewrite required.</p>
       </header>
       {modeToggle}
       <section className={card}>
         {repo
-          ? <NativeBuildPanel paused={nativePaused} repo={repo} branch={repoInspection?.defaultBranch || 'main'} />
-          : <p className="text-slate-400">Choose a GitHub repository in Web → Android first.</p>}
+          ? <NativeBuildPanel paused={nativePaused} repo={repo} branch={repoInspection?.defaultBranch || 'main'} signing={repoInspection?.signing || (defaultKeystore ? 'default' : undefined)} signingProblem={repoInspection?.signingProblem} onStarted={() => setCurrentTab('builds')} />
+          : <p className="text-slate-400">Choose a GitHub repository first.</p>}
       </section>
     </div>;
   }
@@ -384,7 +384,7 @@ export const TwaView: React.FC = () => {
   return <div className="max-w-4xl mx-auto p-3 sm:p-6 space-y-4 text-xs">
     <header>
       <div className="flex items-center gap-2"><Smartphone className="w-5 h-5 text-emerald-300"/><h1 className="text-xl font-bold text-white">Web → Android</h1></div>
-      <p className="text-slate-500 mt-1">Pick the repo, tap Discover once, press Build. Buildable web source uses Capacitor + Android Gradle; URL-only sites keep the native-shell fallback. WyBuild installs the workflow and signs the app for you.</p>
+      <p className="text-slate-500 mt-1">Pick the repo, tap Discover once, press Build. Buildable web source uses Capacitor + Android Gradle; a site with no buildable source needs the Trusted Web Activity shell. WyBuild installs the workflow and signs the app for you.</p>
     </header>
     {modeToggle}
 
@@ -465,9 +465,9 @@ export const TwaView: React.FC = () => {
 
     <section className={card}>
       <div className="flex items-center justify-between gap-2"><div className="flex items-center gap-2 text-white font-semibold"><Smartphone className="w-4 h-4 text-emerald-300"/>Native app features</div><span className="text-[10px] text-slate-500">{(cfg.shell || 'standalone') === 'twa' ? 'TWA MODE' : 'ENGINE-DEPENDENT'}</span></div>
-      <p className="text-slate-500 mt-1">Native capabilities depend on the selected engine. Capacitor source builds bundle <span className="font-mono text-slate-400">window.WyBuildNative</span>; the URL-based native shell uses its own bridge. Google Play reviews the app's behaviour, so request only permissions and features the app genuinely uses.</p>
+      <p className="text-slate-500 mt-1">Native capabilities depend on the selected engine. Capacitor source builds bundle <span className="font-mono text-slate-400">window.WyBuildNative</span>; Trusted Web Activity builds have no WyBuildNative bridge. Google Play reviews the app's behaviour, so request only permissions and features the app genuinely uses.</p>
       <>{(cfg.shell || 'standalone') === 'twa' && <p className="text-rose-300 mt-3">INCOMPATIBLE WORKFLOW: Trusted Web Activity cannot expose the WyBuild native bridge. Native options below are marked red and disabled until you switch to Standard / standalone.</p>}
-        <p className="mt-2 text-[11px] text-slate-500">WyBuild auto-selects Capacitor + Gradle only when the repository has a package.json build script and produces index.html. URL-only projects use the separate native WebView shell. WyBuild checks engine requirements before packaging and applies Android manifest entries for selected native integrations.</p>
+        <p className="mt-2 text-[11px] text-slate-500">WyBuild auto-selects Capacitor + Gradle only when the repository has a package.json build script and produces index.html. Repositories with no buildable web project cannot use the standalone shell; choose Trusted Web Activity for a verified PWA. WyBuild checks engine requirements before packaging and applies Android manifest entries for selected native integrations.</p>
         <details className="mt-3 rounded-xl border border-white/[.06] bg-black/10 p-3"><summary className="cursor-pointer text-sm font-semibold text-emerald-200">MORE backend & sign-in survival settings</summary>
           <p className="mt-2 text-[11px] text-slate-500">A standalone APK has bundled UI but no server behind localhost. Enter your public HTTPS API origin if your app uses a backend. The server must support the selected auth method; WyBuild cannot retrofit your backend's authentication automatically.</p>
           <div className="mt-3 grid gap-3 sm:grid-cols-2">
@@ -483,7 +483,7 @@ export const TwaView: React.FC = () => {
         <details className="mt-3 rounded-xl border border-white/[.06] bg-black/10 p-3"><summary className="cursor-pointer text-sm font-semibold text-emerald-200">MORE native features and integrations</summary><p className="text-[11px] text-slate-500 mt-2">Expand only the capabilities your app actually uses. WyBuild checks engine compatibility before building.</p><div className="grid sm:grid-cols-2 gap-2 mt-3">{NATIVE_OPT_IN.map(f => { const on = (cfg.nativeFeatures || []).includes(f.id); const compat = nativeFeatureCompatibility(f.id, cfg.shell || 'standalone', repoInspection?.nativeBuild); return <button key={f.id} type="button" aria-disabled={!compat.ok} title={compat.reason} onClick={() => { if (!compat.ok && !on) { window.alert(`${compat.label}: ${compat.reason}`); return; } set('nativeFeatures', on ? (cfg.nativeFeatures || []).filter(x => x !== f.id) : [...(cfg.nativeFeatures || []), f.id]); }} className={`text-left rounded-xl border p-3 flex gap-3 ${!compat.ok ? 'border-rose-500/40 bg-rose-500/[.06]' : on ? 'border-emerald-400/40 bg-emerald-400/[.06]' : 'border-emerald-400/20 bg-emerald-400/[.025]'}`}><span className={`w-5 h-5 rounded border flex items-center justify-center shrink-0 ${!compat.ok ? 'border-rose-400 text-rose-300' : on ? 'bg-emerald-400 border-emerald-400 text-black' : 'border-emerald-400/50 text-emerald-300'}`}>{!compat.ok ? <XCircle className="w-3.5 h-3.5"/> : on ? <Check className="w-3.5 h-3.5"/> : <CheckCircle2 className="w-3.5 h-3.5"/>}</span><span className="min-w-0"><b className="text-slate-200 block">{f.label}<span className={`ml-2 inline-flex rounded border px-1.5 py-0.5 align-middle text-[9px] font-bold ${compat.ok ? 'border-emerald-300/20 bg-emerald-300/[.06] text-emerald-200' : 'border-rose-300/20 bg-rose-300/[.06] text-rose-200'}`}>{compat.ok ? 'COMPATIBLE' : 'INCOMPATIBLE'}</span></b><span className="text-[11px] text-slate-500 block mt-1">{f.hint}</span><span className={`text-[10px] block mt-1 ${compat.ok ? 'text-emerald-300' : 'text-rose-300'}`}>{compat.reason}</span></span></button>; })}</div>
         <p className="text-[11px] text-slate-500 mt-3 mb-1">Capacitor source-build bridge (when the source build succeeds)</p>
         <div className="grid sm:grid-cols-2 gap-2">{CAPACITOR_NATIVE.map(label => <div key={label} className="rounded-xl border border-white/[.06] bg-black/20 p-3 flex gap-3"><span className="w-5 h-5 rounded border border-emerald-400/40 bg-emerald-400/10 text-emerald-300 flex items-center justify-center shrink-0"><Check className="w-3.5 h-3.5"/></span><span className="text-[11px] text-slate-400">{label}</span></div>)}</div>
-        <details className="mt-3"><summary className="cursor-pointer text-[11px] text-slate-500">URL-only native shell features</summary><div className="grid sm:grid-cols-2 gap-2 mt-2">{NATIVE_ALWAYS.map(f => <div key={f.id} className="rounded-xl border border-white/[.06] bg-black/20 p-3 flex gap-3"><span className="w-5 h-5 rounded border border-emerald-400/40 bg-emerald-400/10 text-emerald-300 flex items-center justify-center shrink-0"><Check className="w-3.5 h-3.5"/></span><span><b className="text-slate-300 block">{f.label}</b><span className="text-[11px] text-slate-500">{f.hint}</span></span></div>)}</div></details>
+        <details className="mt-3"><summary className="cursor-pointer text-[11px] text-slate-500">Not available in any current build</summary><div className="grid sm:grid-cols-2 gap-2 mt-2">{NATIVE_NOT_IN_CAPACITOR.map(f => <div key={f.id} className="rounded-xl border border-white/[.06] bg-black/20 p-3 flex gap-3"><span className="w-5 h-5 rounded border border-slate-500/40 bg-slate-500/10 text-slate-400 flex items-center justify-center shrink-0"><XCircle className="w-3.5 h-3.5"/></span><span><b className="text-slate-300 block">{f.label}</b><span className="text-[11px] text-slate-500">{f.hint}</span></span></div>)}</div></details>
         <p className="text-slate-600 mt-3">Google Play judges whether the app is more than a website and whether each declared permission is used. Add the script to your site and use these features in real screens; do not enable features you will not use.</p></details>
       </>
     </section>
@@ -522,8 +522,7 @@ export const TwaView: React.FC = () => {
 
     <section className={card}>
       <div className="flex items-center gap-2 text-white font-semibold"><Smartphone className="w-4 h-4 text-emerald-300"/>Screen &amp; gestures</div>
-      <p className="text-slate-500 mt-1">Built into the APK and AAB at build time.</p>
-      <div className="grid sm:grid-cols-2 gap-2 mt-3">{SHELLS.map(m => { const on = (cfg.shell || 'standalone') === m.id; return <button key={m.id} type="button" onClick={() => { set('shell', m.id); if (m.id === 'twa') set('nativeFeatures', []); }} className={`text-left rounded-xl border p-3 ${on ? 'border-emerald-400/30 bg-emerald-400/[.06]' : 'border-white/[.06] bg-black/20'}`}><b className="text-slate-200 block">{m.label}</b><span className="text-[11px] text-slate-500">{m.hint}</span></button>; })}</div>
+      <p className="text-slate-500 mt-1">Built into the selected Capacitor or TWA APK/AAB at build time. Choose the build workflow above to switch engines.</p>
       <div className="grid sm:grid-cols-3 gap-2 mt-3">{SCREEN_MODES.map(m => { const on = (cfg.display === 'minimal-ui' ? 'standalone' : cfg.display) === m.id; return <button key={m.id} type="button" onClick={() => set('display', m.id)} className={`text-left rounded-xl border p-3 ${on ? 'border-emerald-400/30 bg-emerald-400/[.06]' : 'border-white/[.06] bg-black/20'}`}><b className="text-slate-200 block">{m.label}</b><span className="text-[11px] text-slate-500">{m.hint}</span></button>; })}</div>
       <button type="button" onClick={() => set('predictiveBack', !cfg.predictiveBack)} className={`mt-2 w-full text-left rounded-xl border p-3 flex gap-3 ${cfg.predictiveBack ? 'border-emerald-400/30 bg-emerald-400/[.06]' : 'border-white/[.06] bg-black/20'}`}><span className={`w-5 h-5 rounded border flex items-center justify-center shrink-0 ${cfg.predictiveBack ? 'bg-emerald-400 border-emerald-400 text-black' : 'border-slate-600'}`}>{cfg.predictiveBack && <Check className="w-3.5 h-3.5"/>}</span><span><b className="text-slate-200 block">Predictive back gesture</b><span className="text-[11px] text-slate-500">Android 13+ shows the back-swipe preview animation. Older phones ignore it.</span></span></button>
       <div className="mt-3"><label className="text-slate-500">Google Play app-signing SHA-256 <span className="text-slate-600">(optional)</span></label><input className={`${input} font-mono`} value={cfg.playSigningFingerprint || ''} onChange={e => set('playSigningFingerprint', e.target.value.trim())} placeholder="Play Console → Setup → App signing → SHA-256"/></div>

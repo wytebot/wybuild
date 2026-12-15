@@ -242,23 +242,9 @@ export interface ReleasePrep {
 
 export interface ReleaseResult { ok: true; url: string; draft: boolean; tag: string; assets: { name: string; url: string; size: number }[] }
 
-export interface NativeScreen {
-  id: string;
-  title: string;
-  kind: 'text' | 'counter' | 'list';
-  body?: string;
-  label?: string;
-  items?: string[];
-}
-
 export interface NativeAppSpec {
-  appName: string;
-  packageId: string;
-  versionName: string;
-  versionCode: number;
-  minSdk?: number;
-  themeSeed?: string;
-  screens: NativeScreen[];
+  appName: string; packageId: string; versionName: string; versionCode: number;
+  minSdk?: number; buildCommand: string; outputDirectory: string; nativeFeatures: string[];
 }
 
 export const api = {
