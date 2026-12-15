@@ -29,5 +29,7 @@ test('Vercel packages workflow helpers required by the API at runtime', () => {
     'workflow/wybuild/android-smoke.sh',
     'workflow/wybuild/android-quality-gates.py',
     'workflow/wybuild/capacitor-finalize.py',
+    'workflow/wybuild/native-quality-gates.py',
+    'workflow/wybuild/native-emulator-smoke.sh',
   ]) assert.ok(fs.existsSync(new URL('../' + helper, import.meta.url)), `${helper} must exist in deployment source`);
 });

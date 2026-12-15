@@ -27,6 +27,8 @@ test('Vercel API bundle includes both workflow helpers and API libraries', () =>
     'workflow/wybuild/android-smoke.sh',
     'workflow/wybuild/android-quality-gates.py',
     'workflow/wybuild/capacitor-finalize.py',
+    'workflow/wybuild/native-quality-gates.py',
+    'workflow/wybuild/native-emulator-smoke.sh',
     'lib/kv.js',
   ]) assert.ok(fs.existsSync(new URL('../' + path, import.meta.url)), `${path} must exist`);
 });

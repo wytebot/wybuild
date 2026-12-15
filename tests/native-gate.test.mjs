@@ -18,14 +18,18 @@ const cookieFor = (login) => {
 };
 const SPEC = {
   appName: 'PrivateName', packageId: 'com.acme.secretapp', versionName: '1.0', versionCode: 1,
-  screens: [{ id: 'hidden', title: 'PrivateTitle', kind: 'text', body: 'PrivateBody' }],
+  buildCommand: 'npm run build', outputDirectory: 'dist',
 };
 
 async function call(login, { spec = SPEC, path = 'native/build' } = {}) {
   const logs = [], sent = [];
   const { log, error } = console, realFetch = globalThis.fetch;
   console.log = console.error = (...a) => logs.push(a.join(' '));
-  globalThis.fetch = async (url, init) => { sent.push({ url: String(url), init }); return new Response(null, { status: 204 }); };
+  globalThis.fetch = async (url, init) => {
+    const target = String(url); sent.push({ url: target, init });
+    if (target.includes('/actions/secrets?')) return Response.json({ secrets: ['WB_KEYSTORE_BASE64', 'WB_KEYSTORE_PASSWORD', 'WB_KEY_ALIAS', 'WB_KEY_PASSWORD'].map((name) => ({ name })) });
+    return new Response(null, { status: 204 });
+  };
   const out = {};
   const res = { setHeader() {}, end(s) { out.body = JSON.parse(s); }, set statusCode(v) { out.status = v; }, get statusCode() { return out.status; } };
   const post = path === 'native/build';
@@ -80,7 +84,7 @@ test('the stored kill flag stops builds with the env still on, and an unreadable
 });
 
 test('logs carry login, spec hash and result, never spec content', async () => {
-  const badId = { ...SPEC, screens: [{ ...SPEC.screens[0] }, { ...SPEC.screens[0] }] };
+  const badId = { ...SPEC, packageId: 'com.android.app' };
   const cases = [['alice', SPEC, 'dispatched'], ['mallory', SPEC, 'not_allowed'], ['alice', badId, 'failed:BAD_NATIVE_SPEC']];
   for (const [login, spec, result] of cases) {
     const { logs } = await call(login, { spec });
@@ -91,7 +95,7 @@ test('logs carry login, spec hash and result, never spec content', async () => {
 });
 
 test('names the generator cannot compile are rejected before a build starts', async () => {
-  for (const spec of [{ ...SPEC, packageId: 'com.acme.object' }, { ...SPEC, screens: [{ ...SPEC.screens[0], id: 'settings' }] }]) {
+  for (const spec of [{ ...SPEC, packageId: 'com.google.app' }, { ...SPEC, outputDirectory: '../outside' }]) {
     const r = await call('alice', { spec });
     assert.equal(r.body.code, 'BAD_NATIVE_SPEC');
     assert.equal(r.dispatches.length, 0);
