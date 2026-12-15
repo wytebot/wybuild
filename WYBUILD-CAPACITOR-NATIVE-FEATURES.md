@@ -1,6 +1,6 @@
 # WyBuild Capacitor + Android Gradle workflow
 
-WyBuild now selects **Capacitor + Android Gradle** when the connected GitHub repository contains a buildable web app (`package.json` with a `build` script and an `index.html` in `dist/`, `build/`, `www/`, `out/` or `public/`). URL-only websites, non-buildable repositories, and projects explicitly configured for Trusted Web Activity continue through the existing Bubblewrap native-shell path. This keeps URL conversion available instead of silently excluding it.
+WyBuild now selects **Capacitor + Android Gradle** when the connected GitHub repository contains a buildable web app (`package.json` with a `build` script and an `index.html` in `dist/`, `build/`, `www/`, `out/` or `public/`). Projects explicitly configured for Trusted Web Activity use the Bubblewrap TWA path. A repository with no buildable web project is **not** wrapped as a standalone URL app: the workflow stops with an error (use TWA for a verified PWA, or add a static build script).
 
 ## How WyBuild picks the web build script (workflow v34)
 
@@ -71,7 +71,7 @@ await window.WyBuildNative.push.register();
 - Native browser, status bar, orientation lock, keyboard dismissal, app lifecycle/back-button listeners, opt-in horizontal swipe gestures, app information/exit, preferences storage, action sheets and dialogs.
 - Capacitor plugins also contribute their required Android manifest declarations; WyBuild adds explicitly selected permissions from the UI and keeps camera/microphone/GPS hardware optional where appropriate.
 
-The bridge is bundled only into the **built local website**. An arbitrary remote URL cannot automatically call Capacitor plugin APIs unless its website code includes a compatible bridge. URL-only builds retain the legacy native shell and its existing feature set; they do not receive the bundled Capacitor JavaScript bridge.
+The bridge is bundled only into the **built local website**. An arbitrary remote URL cannot automatically call Capacitor plugin APIs unless its website code includes a compatible bridge. Trusted Web Activity builds do not receive the bundled Capacitor JavaScript bridge or any `WyBuildNative` feature.
 
 ## Native Google / Apple login setup
 
@@ -119,20 +119,20 @@ Capacitor plugins work most reliably when the website is bundled locally and its
 - Capacitor plugins are added to the ephemeral checkout's `package.json` before `cap sync`, so the Android native plugin implementations are registered as well as their JavaScript wrappers.
 - A failed `npm run build` now fails the source build; it no longer silently ships a URL wrapper instead of the user's source app. Repositories without a buildable web project can still use the URL-only native shell.
 - Firebase sign-in and remote push require a valid root `google-services.json` matching the configured Android package ID.
-- Remote push and native Firebase sign-in are Capacitor source-build features. Android share-target receiving is currently URL-shell only; a Capacitor source build refuses that combination instead of pretending it was installed. Outgoing share is available through `WyBuildNative.share`.
+- Remote push and native Firebase sign-in are Capacitor source-build features. Android share-target receiving (`sharetarget`) is implemented in the Capacitor engine (see *Incoming Android share target*). Outgoing share is available through `WyBuildNative.share` and, when Native Share Sheet is ticked, `navigator.share()`.
 - Capacitor bridge file writes use the app's private Documents directory by default, not the public Downloads collection.
 
 
 ## Native value and app-store readiness
 
-WyBuild can compile a real Android application package with Capacitor's Android project, native plugin implementations, a custom launcher activity, system/back handling, local notifications, camera/media picker, filesystem, native share sheet, haptics, device/network information, biometric prompts, and optional Firebase authentication/push. For a bundled-source project these plugins are installed and synchronized during the Gradle build; they are not merely JavaScript stubs. The website must actually invoke these capabilities to provide meaningful native utility. A remote URL-only shell cannot automatically add JavaScript-native integrations to an arbitrary third-party website.
+WyBuild can compile a real Android application package with Capacitor's Android project, native plugin implementations, a custom launcher activity, system/back handling, local notifications, camera/media picker, filesystem, native share sheet, haptics, device/network information, biometric prompts, and optional Firebase authentication/push. For a bundled-source project these plugins are installed and synchronized during the Gradle build; they are not merely JavaScript stubs. The website must actually invoke these capabilities to provide meaningful native utility. A Trusted Web Activity cannot add JavaScript-native integrations to a remote website.
 
 Google Play review is not guaranteed by adding plugins or changing the APK wrapper. The app must provide distinct user value, work reliably, disclose data use, request permissions contextually, comply with target API and policy requirements, and avoid low-value repetitive web wrappers. Test on physical devices and complete the Play Console data-safety, privacy, app-access and content declarations. Push and native Firebase login remain opt-in because each app requires its own matching Firebase configuration and signing fingerprints.
 
 
-## Pull to refresh and edge swipe back (opt-in, your site implements them)
+## Pull to refresh and edge swipe back (opt-in, enabled automatically when ticked)
 
-Select **Pull to refresh** and/or **Edge swipe to go back** in Native app features. They are Capacitor source-build features: the URL-based native shell does not include them. WyBuild only supplies the gesture handling. Nothing is active until your site enables it, because only your app knows what "refresh" and "back" mean.
+Select **Pull to refresh** and/or **Edge swipe to go back** in Native app features. They are Capacitor source-build features (not available in Trusted Web Activity builds). When ticked, WyBuild enables them with default behaviour (reload the page / go back through history); your site can replace either with `pullToRefresh.enable({ onRefresh })` or `swipeBack.enable({ onBack })`.
 
 ```js
 window.addEventListener('wybuild-native-ready', () => {
@@ -201,7 +201,7 @@ This is deterministic helper installation, not a guarantee that the helper is wi
 WyBuild now evaluates native feature compatibility against the selected shell and repository inspection before enabling an option:
 
 - **Trusted Web Activity (TWA):** native bridge features are incompatible and shown in red. The backend rejects any selected native bridge feature before reserving build credits.
-- **Standard / standalone URL shell:** supports the URL-shell bridge plus the `biometric`, `sharetarget`, and `reminders` opt-ins.
+- **Standard / standalone:** always a Capacitor source build. Every `WyBuildNative` opt-in, including `biometric`, `sharetarget` and `reminders`, is Capacitor-only and is checked for a buildable static source project before dispatch.
 - **Capacitor source build:** Capacitor-only selections require a repository `package.json` and a supported static build script (`wybuild:build`, `build:capacitor-web`, `build:static`, or `build`). The workflow verifies that the script actually emits a usable `index.html`; if it falls back to the URL shell, it stops rather than silently omitting selected features.
 - **Native Google sign-in and remote push:** require Firebase Android configuration for the exact package ID. Missing configuration is marked incompatible before dispatch when WyBuild can inspect the repository.
 - **Integrations:** native Capacitor integrations are marked red for TWA or repositories without a source-build candidate. The backend repeats the compatibility checks; UI state is not treated as a security or build guarantee.

@@ -17,10 +17,9 @@ import { getMessaging as getFirebaseAdminMessaging } from 'firebase-admin/messag
 
 const TWA_WORKFLOW_FILE = 'wybuild-twa.yml';
 const NATIVE_WORKFLOW_FILE = 'wybuild-native.yml';
-// Native (Kotlin + Compose) builds: billing mirrors the TWA route (see native/build below).
-const NATIVE_KINDS = new Set(['text', 'counter', 'list']);
+// Native web-to-APK builds: billing mirrors the TWA route (see native/build below).
 const TWA_WORKFLOW_PATH = `.github/workflows/${TWA_WORKFLOW_FILE}`;
-const TWA_WORKFLOW_VERSION = 59;
+const TWA_WORKFLOW_VERSION = 60;
 const TWA_MIN_SDK = 24; // androidbrowserhelper 2.7.x declares minSdk 24; a lower value fails the manifest merge
 // every file committed to a repo for each workflow kind: [path in repo, path in ./workflow]
 const WORKFLOW_KINDS = {
@@ -50,8 +49,10 @@ const WORKFLOW_KINDS = {
   native: {
     file: NATIVE_WORKFLOW_FILE,
     path: `.github/workflows/${NATIVE_WORKFLOW_FILE}`,
-    version: 2,
-    files: [[`.github/workflows/${NATIVE_WORKFLOW_FILE}`, 'wybuild-native.yml']],
+    version: 5,
+    files: [
+      [`.github/workflows/${NATIVE_WORKFLOW_FILE}`, 'wybuild-native.yml'],
+    ],
   },
 };
 const kindOf = (v) => (v === 'native' ? 'native' : 'twa');
@@ -117,7 +118,7 @@ async function loadArtifactZip(session, repo, artifactId) {
 }
 
 // Native builds: take the single .apk or .aab out of GitHub's zip wrapper and send just that file.
-const nativeFileName = (repo, artifactId, kind) => `${repo.split('/')[1].replace(/[^A-Za-z0-9_.-]/g, '-')}-${artifactId}-unsigned.${kind}`;
+const nativeFileName = (repo, artifactId, kind) => `${repo.split('/')[1].replace(/[^A-Za-z0-9_.-]/g, '-')}-${artifactId}-release.${kind}`;
 async function loadNativeBinary(session, repo, artifactId) {
   const meta = await ghJson(session, `/repos/${repo}/actions/artifacts/${artifactId}`, undefined, 'reading the build artifact');
   const kind = /^wb-native-(apk|aab)$/.exec(meta.name || '')?.[1];
@@ -386,53 +387,27 @@ function bodyOf(req) {
   }
 }
 
-// Words that cannot be a Kotlin or Java package segment. Keep in step with the template's tools/generate.py.
-const NATIVE_KEYWORDS = new Set('abstract as assert boolean break byte case catch char class const continue default do double else enum extends false final finally float for fun goto if implements import in instanceof int interface is long native new null object package private protected public return short static strictfp super switch synchronized this throw throws transient true try typealias typeof val var void volatile when while'.split(' '));
-
-// Mirrors the generator's checks so bad input fails here, before a build is started.
+// Validate web-to-APK metadata. User repositories provide the web source; no Kotlin screens are accepted.
 function nativeSpecOrThrow(raw) {
   const spec = typeof raw === 'string' ? (() => { try { return JSON.parse(raw); } catch { return null; } })() : raw;
   const bad = (msg) => { throw new HttpError(400, msg, 'BAD_NATIVE_SPEC'); };
-  if (!spec || typeof spec !== 'object') bad('The app specification is missing or is not valid JSON.');
+  if (!spec || typeof spec !== 'object') bad('The web app build settings are missing or invalid.');
   const name = String(spec.appName || '').trim();
   if (name.length < 1 || name.length > 30) bad('App name must be 1 to 30 characters.');
   const pkg = String(spec.packageId || '');
-  if (!/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*){2,}$/.test(pkg)) bad('Package id must look like com.company.app (lowercase, at least three parts).');
-  if (/^(com\.example|com\.android|android|com\.google|java|kotlin)(\.|$)/.test(pkg)) bad('That package namespace is reserved. Use your own, e.g. com.yourbrand.app.');
-  if (pkg.split('.').some((x) => NATIVE_KEYWORDS.has(x))) bad('Package id must not contain a Kotlin or Java keyword.');
+  if (!/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*){2,}$/.test(pkg) || /^(com\.example|com\.android|android|com\.google)(\.|$)/.test(pkg)) bad('Package ID must be a valid, non-reserved ID such as com.yourbrand.app.');
   if (!Number.isInteger(spec.versionCode) || spec.versionCode < 1) bad('Version code must be a positive whole number.');
-  if (!/^\d+\.\d+(\.\d+)?$/.test(String(spec.versionName || ''))) bad('Version name must look like 1.0 or 1.0.0.');
+  if (!/^\d+\.\d+(\.\d+)?$/.test(String(spec.versionName || ''))) bad('Version must look like 1.0 or 1.0.0.');
   const minSdk = spec.minSdk ?? 24;
-  if (!Number.isInteger(minSdk) || minSdk < 24 || minSdk > 36) bad('Minimum Android version must be 24 to 36.');
-  const seed = String(spec.themeSeed || '#006A5D');
-  if (!/^#[0-9A-Fa-f]{6}$/.test(seed)) bad('Theme colour must be #RRGGBB.');
-  const screens = Array.isArray(spec.screens) ? spec.screens : [];
-  if (screens.length < 1 || screens.length > 4) bad('Use 1 to 4 screens.');
-  const ids = new Set();
-  const clean = screens.map((s, i) => {
-    const id = String(s?.id || '');
-    if (!/^[a-z][a-z0-9]{0,23}$/.test(id)) bad(`Screen ${i + 1}: id must be lowercase letters or digits.`);
-    if (NATIVE_KEYWORDS.has(id) || id === 'settings') bad(`Screen ${i + 1}: that id is reserved. Choose another.`);
-    if (ids.has(id)) bad(`Screen id "${id}" is used twice.`);
-    ids.add(id);
-    const title = String(s.title || '').trim();
-    if (title.length < 1 || title.length > 40) bad(`Screen ${i + 1}: title must be 1 to 40 characters.`);
-    if (!NATIVE_KINDS.has(s.kind)) bad(`Screen ${i + 1}: kind must be text, counter or list.`);
-    if (s.kind === 'text') {
-      const body = String(s.body || '');
-      if (body.length < 1 || body.length > 2000) bad(`Screen ${i + 1}: text must be 1 to 2000 characters.`);
-      return { id, title, kind: 'text', body };
-    }
-    if (s.kind === 'counter') {
-      const label = String(s.label || '').trim();
-      if (label.length < 1 || label.length > 40) bad(`Screen ${i + 1}: counter label must be 1 to 40 characters.`);
-      return { id, title, kind: 'counter', label };
-    }
-    const items = Array.isArray(s.items) ? s.items.map((x) => String(x)) : [];
-    if (items.length < 1 || items.length > 100 || items.some((x) => x.length < 1 || x.length > 200)) bad(`Screen ${i + 1}: list needs 1 to 100 items of up to 200 characters.`);
-    return { id, title, kind: 'list', items };
-  });
-  return { appName: name, packageId: pkg, versionName: spec.versionName, versionCode: spec.versionCode, minSdk, themeSeed: seed, screens: clean };
+  if (!Number.isInteger(minSdk) || minSdk < 24 || minSdk > 36) bad('Minimum Android SDK must be 24 to 36.');
+  const buildCommand = String(spec.buildCommand || 'npm run build').trim();
+  if (!buildCommand || buildCommand.length > 240 || /[\n\r]/.test(buildCommand)) bad('Build command must be a single command of up to 240 characters.');
+  const outputDirectory = String(spec.outputDirectory || 'auto').trim();
+  if (!outputDirectory || outputDirectory.length > 160 || outputDirectory.startsWith('/') || outputDirectory.split(/[\\/]/).includes('..') || !/^[A-Za-z0-9._\/-]+$/.test(outputDirectory)) bad('Output directory must be a relative repository path, or auto.');
+  const allowedFeatures = new Set(['camera','microphone','files','notifications','location','share','haptics','biometrics']);
+  const nativeFeatures = Array.isArray(spec.nativeFeatures) ? [...new Set(spec.nativeFeatures.map(String))] : [];
+  if (nativeFeatures.length > allowedFeatures.size || nativeFeatures.some((feature) => !allowedFeatures.has(feature))) bad('One or more selected native integrations are unsupported. Refresh the Native Android workflow.');
+  return { appName: name, packageId: pkg, versionName: spec.versionName, versionCode: spec.versionCode, minSdk, buildCommand, outputDirectory, nativeFeatures };
 }
 
 function checkRepo(repo) {
@@ -1758,7 +1733,9 @@ async function repoSecretNames(session, repo) {
   }
 }
 
-const CORE_SECRETS = ['WB_KEYSTORE_BASE64', 'WB_KEYSTORE_PASSWORD', 'WB_KEY_ALIAS'];
+// A release key is ready only when all four inputs are present. Treat a missing key password
+// as incomplete too; the workflow must never discover this only after Gradle has finished.
+const CORE_SECRETS = SECRET_NAMES;
 const hasCoreSecrets = (names) => !!names && CORE_SECRETS.every((n) => names.has(n));
 const defaultMarkerKey = (repo) => `wb:dks:${String(repo).toLowerCase()}`;
 // fingerprint of the default key WyBuild last copied into this repo (absent => the repo's key is the owner's own)
@@ -2041,7 +2018,7 @@ function defaultPackageId(hostname) {
 
 const PKG_RE = /^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/;
 const NATIVE_OPTIN = ['downloads', 'biometric', 'sharetarget', 'reminders', 'googleauth', 'push', 'pulltorefresh', 'swipeback', 'shareout', 'fileaccess', 'networkstatus', 'deviceinfo', 'haptics', 'deeplinks', 'localnotifications', 'playbilling'];
-const CAPACITOR_ONLY_FEATURES = new Set(['downloads','googleauth', 'push', 'pulltorefresh', 'swipeback', 'shareout', 'fileaccess', 'networkstatus', 'deviceinfo', 'haptics', 'deeplinks', 'localnotifications', 'playbilling']);
+const CAPACITOR_ONLY_FEATURES = new Set(['downloads', 'biometric', 'sharetarget', 'reminders', 'googleauth', 'push', 'pulltorefresh', 'swipeback', 'shareout', 'fileaccess', 'networkstatus', 'deviceinfo', 'haptics', 'deeplinks', 'localnotifications', 'playbilling']);
 function sourceBuildInfo(pkg) {
   const scripts = pkg?.scripts || {};
   const buildScript = ['wybuild:build', 'build:capacitor-web', 'build:static', 'build'].find((name) => scripts[name]) || '';
@@ -3430,7 +3407,7 @@ async function route(req, res, path, query) {
     }
     // install the keystore variables together with the workflow so the repo is ready for its first build
     let signing = 'none';
-    if (kindOf(kind) === 'twa') {
+    if (kindOf(kind) === 'twa' || kindOf(kind) === 'native') {
       try { await prepareSigning(session, repo); signing = await signingStatus(session, repo); } catch { /* reported at build time with a precise reason */ }
     }
     return send(res, 200, { ok: true, branch: target, signing });
@@ -3440,8 +3417,8 @@ async function route(req, res, path, query) {
     throw new HttpError(410, 'The standalone Flutter/Gradle workflow has been removed. Use Web → Android.', 'WEB_ONLY');
   }
 
-  // Native (Kotlin + Jetpack Compose) app build: no WebView. The workflow generates the project from the
-  // spec with the native template's generator, then builds, tests and checks it.
+  // Web-to-APK build: validates Android metadata and static web build settings, then dispatches the
+  // repository workflow to build the web app and package its output in a generated Android shell.
   if (path === 'native/build' && post) {
     const session = await requireSession(req);
     const body = bodyOf(req);
@@ -3457,6 +3434,9 @@ async function route(req, res, path, query) {
       const branch = String(body.branch || 'main');
       if (!/^[A-Za-z0-9._\/-]{1,120}$/.test(branch)) throw new HttpError(400, 'Invalid branch name.', 'BAD_BRANCH');
       const spec = nativeSpecOrThrow(body.spec);
+      // Native outputs are release APK/AAB files, never unsigned debug artifacts. Copy/validate the
+      // configured release key into this repo's encrypted Actions secrets before reserving quota.
+      await prepareSigning(session, repo);
       // Same billing path as the TWA build: reserve quota and concurrency first, issue a one-time ticket,
       // and let the run's authorize step redeem it (that step counts free builds and refuses runs started
       // outside the app). Every failure before the run starts releases the reservation.
