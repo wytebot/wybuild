@@ -1,0 +1,251 @@
+# wybuild-native-workflow-version: 5
+# Builds an existing static web project into a signed Android app. No user-authored Kotlin project.
+name: WyBuild Web to Android
+on:
+  workflow_dispatch:
+    inputs:
+      spec:
+        description: Android package and web build settings written by WyBuild
+        required: true
+        type: string
+      wb_ticket:
+        description: One-time WyBuild build ticket
+        type: string
+        default: ""
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: wybuild-web-android-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  web-to-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      WB_APP_URL: "__WYBUILD_APP_URL__"
+      WB_TICKET: ${{ inputs.wb_ticket }}
+      WB_KEYSTORE_BASE64: ${{ secrets.WB_KEYSTORE_BASE64 }}
+      WB_KEYSTORE_PASSWORD: ${{ secrets.WB_KEYSTORE_PASSWORD }}
+      WB_KEY_ALIAS: ${{ secrets.WB_KEY_ALIAS }}
+      WB_KEY_PASSWORD: ${{ secrets.WB_KEY_PASSWORD }}
+    steps:
+      - name: Authorize with WyBuild
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$WB_APP_URL" in https://*) ;; *) echo "::error::Install or update this workflow from WyBuild."; exit 1 ;; esac
+          jq -n --arg t "$WB_TICKET" --arg repo "$GITHUB_REPOSITORY" --arg run "$GITHUB_RUN_ID" --arg att "$GITHUB_RUN_ATTEMPT" --arg ev "$GITHUB_EVENT_NAME" '{ticket:$t,repo:$repo,runId:$run,runAttempt:$att,event:$ev}' > "$RUNNER_TEMP/wb-auth.json"
+          CODE=$(curl -sS --retry 3 --retry-all-errors -m 30 -o "$RUNNER_TEMP/wb-auth-response.json" -w '%{http_code}' -H 'Content-Type: application/json' --data @"$RUNNER_TEMP/wb-auth.json" "${WB_APP_URL%/}/api/build/authorize" || true)
+          if [ "$CODE" != 200 ]; then cat "$RUNNER_TEMP/wb-auth-response.json" || true; echo "::error::WyBuild authorization failed ($CODE)."; exit 1; fi
+      - name: Checkout web repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install web dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f pnpm-lock.yaml ]; then corepack enable; pnpm install --frozen-lockfile
+          elif [ -f yarn.lock ]; then corepack enable; yarn install --immutable || yarn install --frozen-lockfile
+          elif [ -f package-lock.json ]; then npm ci
+          elif [ -f package.json ]; then npm install
+          else echo "::error::No package.json found. This workflow requires a web project."; exit 1; fi
+      - name: Build web application
+        env:
+          BUILD_COMMAND: ${{ fromJSON(inputs.spec).buildCommand }}
+          OUTPUT_DIRECTORY: ${{ fromJSON(inputs.spec).outputDirectory }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Running configured web build command: $BUILD_COMMAND"
+          bash -eo pipefail -c "$BUILD_COMMAND"
+          if [ "$OUTPUT_DIRECTORY" = "auto" ]; then
+            for candidate in dist build out; do if [ -f "$candidate/index.html" ]; then OUTPUT_DIRECTORY="$candidate"; break; fi; done
+          fi
+          [ -n "$OUTPUT_DIRECTORY" ] && [ -f "$OUTPUT_DIRECTORY/index.html" ] || { echo "::error::Could not find index.html in the configured output directory. Set Output directory to the folder containing index.html. Server-rendered apps must be statically exported."; exit 1; }
+          mkdir -p "$RUNNER_TEMP/web-assets"
+          cp -R "$OUTPUT_DIRECTORY"/. "$RUNNER_TEMP/web-assets/"
+          test -s "$RUNNER_TEMP/web-assets/index.html"
+          echo "WEB_ASSETS=$RUNNER_TEMP/web-assets" >> "$GITHUB_ENV"
+      - name: Validate signing credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in WB_KEYSTORE_BASE64 WB_KEYSTORE_PASSWORD WB_KEY_ALIAS WB_KEY_PASSWORD; do [ -n "${!name:-}" ] || { echo "::error::Missing release signing secret $name. Configure signing in WyBuild."; exit 1; }; done
+          printf '%s' "$WB_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/wybuild-release.jks"
+          keytool -list -keystore "$RUNNER_TEMP/wybuild-release.jks" -storepass "$WB_KEYSTORE_PASSWORD" -alias "$WB_KEY_ALIAS" >/dev/null
+      - name: Set up Android build tools
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - name: Install Android SDK
+        uses: android-actions/setup-android@v3
+      - name: Install Android platform and build tools
+        run: yes | sdkmanager --licenses >/dev/null && sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Generate Android web container
+        env:
+          SPEC: ${{ inputs.spec }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_NAME=$(jq -r '.appName' <<< "$SPEC"); PACKAGE_ID=$(jq -r '.packageId' <<< "$SPEC"); VERSION_NAME=$(jq -r '.versionName' <<< "$SPEC"); VERSION_CODE=$(jq -r '.versionCode' <<< "$SPEC"); MIN_SDK=$(jq -r '.minSdk // 24' <<< "$SPEC")
+          FEATURES=$(jq -r '(.nativeFeatures // []) | join(",")' <<< "$SPEC")
+          mkdir -p android-app/app/src/main/assets/www android-app/app/src/main/java/$(echo "$PACKAGE_ID" | tr . /)
+          cp -R "$WEB_ASSETS"/. android-app/app/src/main/assets/www/
+          cat > android-app/settings.gradle <<'GRADLE'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }
+          rootProject.name = 'WyBuildWebApp'
+          include ':app'
+          GRADLE
+          cat > android-app/build.gradle <<'GRADLE'
+          plugins { id 'com.android.application' version '8.10.1' apply false }
+          GRADLE
+          cat > android-app/gradle.properties <<'GRADLE'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          GRADLE
+          cat > android-app/app/build.gradle <<'GRADLE'
+          plugins { id 'com.android.application' }
+          android {
+            namespace System.getenv('PACKAGE_ID')
+            compileSdk 36
+            defaultConfig { applicationId System.getenv('PACKAGE_ID'); minSdk Integer.parseInt(System.getenv('MIN_SDK')); targetSdk 36; versionCode Integer.parseInt(System.getenv('VERSION_CODE')); versionName System.getenv('VERSION_NAME') }
+            signingConfigs { release { storeFile file(System.getenv('KEYSTORE_FILE')); storePassword System.getenv('KEYSTORE_PASSWORD'); keyAlias System.getenv('KEY_ALIAS'); keyPassword System.getenv('KEY_PASSWORD') } }
+            buildTypes { release { signingConfig signingConfigs.release; minifyEnabled true; proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro' } }
+          }
+          dependencies { implementation 'androidx.webkit:webkit:1.12.1'; implementation 'androidx.biometric:biometric:1.1.0'; implementation 'androidx.fragment:fragment:1.8.6' }
+          GRADLE
+          cat > android-app/app/proguard-rules.pro <<'RULES'
+          -keepclassmembers class * extends android.webkit.WebViewClient { *; }
+          RULES
+          export FEATURES
+          python3 - <<'PYMANIFEST'
+          import os, xml.etree.ElementTree as ET
+          features=set(filter(None,os.environ.get('FEATURES','').split(',')))
+          android='http://schemas.android.com/apk/res/android'; ET.register_namespace('android',android)
+          root=ET.Element('manifest');
+          def permission(name): ET.SubElement(root,'uses-permission',{f'{{{android}}}name':name})
+          permission('android.permission.INTERNET')
+          if 'camera' in features: permission('android.permission.CAMERA')
+          if 'microphone' in features: permission('android.permission.RECORD_AUDIO')
+          if 'location' in features:
+              permission('android.permission.ACCESS_COARSE_LOCATION'); permission('android.permission.ACCESS_FINE_LOCATION')
+          if 'notifications' in features: permission('android.permission.POST_NOTIFICATIONS')
+          if 'haptics' in features: permission('android.permission.VIBRATE')
+          if 'camera' in features: ET.SubElement(root,'uses-feature',{f'{{{android}}}name':'android.hardware.camera',f'{{{android}}}required':'false'})
+          if 'microphone' in features: ET.SubElement(root,'uses-feature',{f'{{{android}}}name':'android.hardware.microphone',f'{{{android}}}required':'false'})
+          app=ET.SubElement(root,'application',{f'{{{android}}}label':'@string/app_name',f'{{{android}}}theme':'@android:style/Theme.Material.Light.NoActionBar',f'{{{android}}}usesCleartextTraffic':'false',f'{{{android}}}hardwareAccelerated':'true',f'{{{android}}}allowBackup':'false'})
+          activity=ET.SubElement(app,'activity',{f'{{{android}}}name':'.MainActivity',f'{{{android}}}exported':'true',f'{{{android}}}configChanges':'orientation|screenSize|keyboardHidden',f'{{{android}}}screenOrientation':'unspecified',f'{{{android}}}windowSoftInputMode':'adjustResize'})
+          intent=ET.SubElement(activity,'intent-filter'); ET.SubElement(intent,'action',{f'{{{android}}}name':'android.intent.action.MAIN'}); ET.SubElement(intent,'category',{f'{{{android}}}name':'android.intent.category.LAUNCHER'})
+          ET.ElementTree(root).write('android-app/app/src/main/AndroidManifest.xml',encoding='utf-8',xml_declaration=True)
+          PYMANIFEST
+          cat > "android-app/app/src/main/java/$(echo "$PACKAGE_ID" | tr . /)/MainActivity.java" <<'JAVA'
+          package PACKAGE_PLACEHOLDER;
+          import android.Manifest; import android.app.*; import android.os.*; import android.content.*; import android.content.pm.PackageManager; import android.net.Uri; import android.webkit.*; import android.view.*; import android.view.inputmethod.InputMethodManager; import android.widget.*; import android.provider.Settings; import android.location.*; import android.media.*; import android.os.VibrationEffect; import androidx.core.app.ActivityCompat; import androidx.core.content.ContextCompat; import androidx.webkit.WebViewAssetLoader; import androidx.webkit.WebViewClientCompat; import androidx.fragment.app.FragmentActivity; import androidx.biometric.*; import java.io.*; import java.util.*; import java.util.concurrent.Executor;
+          public final class MainActivity extends FragmentActivity {
+            private static final Set<String> FEATURES = new HashSet<>(Arrays.asList("FEATURES_PLACEHOLDER".split(",")));
+            private static final int REQ_PERMS=811, REQ_FILE=812; private WebView web; private ValueCallback<Uri[]> fileCallback; private PermissionRequest webPermissionRequest; private String pendingNativeCallback=""; private String pendingPermission=""; private String pendingNotificationTitle=""; private String pendingNotificationMessage="";
+            private boolean enabled(String f){return FEATURES.contains(f);} private boolean granted(String p){return ContextCompat.checkSelfPermission(this,p)==PackageManager.PERMISSION_GRANTED;}
+            @Override public void onCreate(Bundle state){super.onCreate(state); getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE); web=new WebView(this); web.setLayoutParams(new ViewGroup.LayoutParams(-1,-1)); web.setLayerType(View.LAYER_TYPE_HARDWARE,null); WebSettings s=web.getSettings(); s.setJavaScriptEnabled(true); s.setDomStorageEnabled(true); s.setDatabaseEnabled(true); s.setAllowFileAccess(false); s.setAllowContentAccess(true); s.setMediaPlaybackRequiresUserGesture(false); s.setJavaScriptCanOpenWindowsAutomatically(false); s.setSupportMultipleWindows(false); s.setLoadsImagesAutomatically(true); s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW); if(Build.VERSION.SDK_INT>=23)s.setOffscreenPreRaster(true); if(Build.VERSION.SDK_INT>=26)s.setSafeBrowsingEnabled(true); 
+              WebViewAssetLoader loader=new WebViewAssetLoader.Builder().addPathHandler("/assets/",path->{String asset=path.startsWith("www/")?path:"www/"+path;try{InputStream in=getAssets().open(asset);String ext=asset.contains(".")?asset.substring(asset.lastIndexOf('.')+1):"html";String mime=MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);return new WebResourceResponse(mime==null?"application/octet-stream":mime,"UTF-8",in);}catch(FileNotFoundException missing){if(path.contains("."))return null;try{return new WebResourceResponse("text/html","UTF-8",getAssets().open("www/index.html"));}catch(Exception ignored){return null;}}catch(Exception error){return null;}}).build();
+              web.addJavascriptInterface(new NativeBridge(),"WyBuildNative"); web.setWebViewClient(new WebViewClientCompat(){@Override public WebResourceResponse shouldInterceptRequest(WebView v,android.webkit.WebResourceRequest r){return loader.shouldInterceptRequest(r.getUrl());}@Override public boolean shouldOverrideUrlLoading(WebView v,android.webkit.WebResourceRequest r){String u=r.getUrl().toString();if(u.startsWith("https://appassets.androidplatform.net/"))return false; if(u.startsWith("https://")||u.startsWith("http://")){try{startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse(u)));}catch(Exception ignored){}return true;}return true;}});
+              web.setWebChromeClient(new WebChromeClient(){@Override public boolean onShowFileChooser(WebView v,ValueCallback<Uri[]> cb,FileChooserParams params){if(!enabled("files")){cb.onReceiveValue(null);return false;}if(fileCallback!=null)fileCallback.onReceiveValue(null);fileCallback=cb;Intent i=params.createIntent();try{startActivityForResult(i,REQ_FILE);}catch(Exception e){fileCallback=null;cb.onReceiveValue(null);}return true;}@Override public void onPermissionRequest(PermissionRequest request){runOnUiThread(()->{ArrayList<String> resources=new ArrayList<>();for(String r:request.getResources()){if(r.equals(PermissionRequest.RESOURCE_VIDEO_CAPTURE)&&enabled("camera")&&granted(Manifest.permission.CAMERA))resources.add(r);if(r.equals(PermissionRequest.RESOURCE_AUDIO_CAPTURE)&&enabled("microphone")&&granted(Manifest.permission.RECORD_AUDIO))resources.add(r);}if(resources.size()==request.getResources().length){request.grant(resources.toArray(new String[0]));return;} ArrayList<String> needed=new ArrayList<>(); if(request.getResources().length>0){for(String r:request.getResources()){if(r.equals(PermissionRequest.RESOURCE_VIDEO_CAPTURE)&&enabled("camera")&&!granted(Manifest.permission.CAMERA))needed.add(Manifest.permission.CAMERA);if(r.equals(PermissionRequest.RESOURCE_AUDIO_CAPTURE)&&enabled("microphone")&&!granted(Manifest.permission.RECORD_AUDIO))needed.add(Manifest.permission.RECORD_AUDIO);}} if(!needed.isEmpty()){webPermissionRequest=request;ActivityCompat.requestPermissions(MainActivity.this,needed.toArray(new String[0]),REQ_PERMS);}else request.deny();});}});
+              web.setDownloadListener((url,ua,cd,mime,len)->{try{DownloadManager.Request req=new DownloadManager.Request(Uri.parse(url));req.setMimeType(mime);req.addRequestHeader("User-Agent",ua);req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS,URLUtil.guessFileName(url,cd,mime));((DownloadManager)getSystemService(DOWNLOAD_SERVICE)).enqueue(req);toast("Download started");}catch(Exception e){toast("Download failed");}}); setContentView(web); web.loadUrl("https://appassets.androidplatform.net/assets/www/index.html"); }
+            private void js(String callback,String value){if(web==null||callback==null||callback.isEmpty())return;String safe=value.replace("\\","\\\\").replace("'","\\'").replace("\n","\\n").replace("\r","");web.post(()->web.evaluateJavascript("window.dispatchEvent(new CustomEvent('wybuild:native',{detail:{callback:'"+callback+"',value:'"+safe+"'}}))",null));}
+            private void toast(String m){runOnUiThread(()->Toast.makeText(this,m,Toast.LENGTH_SHORT).show());}
+            private String featuresCsv(){StringBuilder b=new StringBuilder();for(String f:FEATURES){if(b.length()>0)b.append(',');b.append(f);}return b.toString();}
+            private class NativeBridge {
+              @JavascriptInterface public String getInfo(){return "{\"platform\":\"android\",\"native\":true,\"features\":\""+featuresCsv()+"\",\"android\":\""+Build.VERSION.RELEASE+"\"}";}
+              @JavascriptInterface public boolean isFeatureEnabled(String f){return enabled(f);}
+              @JavascriptInterface public void vibrate(int ms){if(!enabled("haptics"))return;try{Vibrator v=(Vibrator)getSystemService(VIBRATOR_SERVICE);if(Build.VERSION.SDK_INT>=26)v.vibrate(VibrationEffect.createOneShot(Math.max(1,Math.min(ms,1000)),VibrationEffect.DEFAULT_AMPLITUDE));else v.vibrate(ms);}catch(Exception ignored){}}
+              @JavascriptInterface public void share(String title,String text,String url){if(!enabled("share"))return;runOnUiThread(()->{Intent i=new Intent(Intent.ACTION_SEND);i.setType("text/plain");i.putExtra(Intent.EXTRA_SUBJECT,title);i.putExtra(Intent.EXTRA_TEXT,(text==null?"":text)+((url==null||url.isEmpty())?"":"\n"+url));startActivity(Intent.createChooser(i,"Share"));});}
+              @JavascriptInterface public void notify(String callback,String title,String message){if(!enabled("notifications")){js(callback,"feature-disabled");return;}runOnUiThread(()->{if(Build.VERSION.SDK_INT>=33&&!granted(Manifest.permission.POST_NOTIFICATIONS)){pendingNativeCallback=callback;pendingPermission="notification";pendingNotificationTitle=title;pendingNotificationMessage=message;ActivityCompat.requestPermissions(MainActivity.this,new String[]{Manifest.permission.POST_NOTIFICATIONS},REQ_PERMS);return;}showNotification(title,message);js(callback,"shown");});}
+              @JavascriptInterface public void location(String callback){if(!enabled("location")){js(callback,"feature-disabled");return;}runOnUiThread(()->{if(!granted(Manifest.permission.ACCESS_FINE_LOCATION)&&!granted(Manifest.permission.ACCESS_COARSE_LOCATION)){pendingNativeCallback=callback;pendingPermission="location";ActivityCompat.requestPermissions(MainActivity.this,new String[]{Manifest.permission.ACCESS_FINE_LOCATION,Manifest.permission.ACCESS_COARSE_LOCATION},REQ_PERMS);return;}deliverLocation(callback);});}
+              @JavascriptInterface public void authenticate(String callback){if(!enabled("biometrics")){js(callback,"feature-disabled");return;}runOnUiThread(()->{BiometricManager bm=BiometricManager.from(MainActivity.this);if(bm.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG|BiometricManager.Authenticators.DEVICE_CREDENTIAL)!=BiometricManager.BIOMETRIC_SUCCESS){js(callback,"unavailable");return;}Executor ex=ContextCompat.getMainExecutor(MainActivity.this);BiometricPrompt prompt=new BiometricPrompt(MainActivity.this,ex,new BiometricPrompt.AuthenticationCallback(){@Override public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult r){js(callback,"success");}@Override public void onAuthenticationError(int code,CharSequence msg){js(callback,"error:"+msg);}@Override public void onAuthenticationFailed(){js(callback,"failed");}});BiometricPrompt.PromptInfo info=new BiometricPrompt.PromptInfo.Builder().setTitle("Verify your identity").setSubtitle("Authenticate to continue").setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG|BiometricManager.Authenticators.DEVICE_CREDENTIAL).build();prompt.authenticate(info);});}
+            }
+            private void showNotification(String title,String message){String channel="wybuild_general";NotificationManager nm=(NotificationManager)getSystemService(NOTIFICATION_SERVICE);if(Build.VERSION.SDK_INT>=26)nm.createNotificationChannel(new NotificationChannel(channel,"App notifications",NotificationManager.IMPORTANCE_DEFAULT));Notification.Builder b=Build.VERSION.SDK_INT>=26?new Notification.Builder(MainActivity.this,channel):new Notification.Builder(MainActivity.this);b.setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle(title).setContentText(message).setAutoCancel(true);nm.notify((int)(System.currentTimeMillis()%Integer.MAX_VALUE),b.build());}
+            private void deliverLocation(String callback){try{LocationManager lm=(LocationManager)getSystemService(LOCATION_SERVICE);Location l=null;try{l=lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER);}catch(Exception ignored){}if(l==null)try{l=lm.getLastKnownLocation(LocationManager.GPS_PROVIDER);}catch(Exception ignored){}if(l!=null){js(callback,l.getLatitude()+","+l.getLongitude());return;}String provider=lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)?LocationManager.NETWORK_PROVIDER:LocationManager.GPS_PROVIDER;lm.requestSingleUpdate(provider,new LocationListener(){@Override public void onLocationChanged(Location value){js(callback,value.getLatitude()+","+value.getLongitude());}@Override public void onProviderEnabled(String p){}@Override public void onProviderDisabled(String p){}@Override public void onStatusChanged(String p,int status,Bundle extras){}},Looper.getMainLooper());}catch(Exception e){js(callback,"unavailable");}}
+            @Override public void onRequestPermissionsResult(int requestCode,String[] permissions,int[] results){super.onRequestPermissionsResult(requestCode,permissions,results);if(requestCode==REQ_PERMS){boolean ok=results.length>0;if("location".equals(pendingPermission)){ok=false;for(int r:results)if(r==PackageManager.PERMISSION_GRANTED)ok=true;}else{for(int r:results)if(r!=PackageManager.PERMISSION_GRANTED)ok=false;}if(webPermissionRequest!=null){if(ok){ArrayList<String> grantedResources=new ArrayList<>();for(String r:webPermissionRequest.getResources()){if(r.equals(PermissionRequest.RESOURCE_VIDEO_CAPTURE)&&enabled("camera")&&granted(Manifest.permission.CAMERA))grantedResources.add(r);if(r.equals(PermissionRequest.RESOURCE_AUDIO_CAPTURE)&&enabled("microphone")&&granted(Manifest.permission.RECORD_AUDIO))grantedResources.add(r);}if(grantedResources.size()==webPermissionRequest.getResources().length)webPermissionRequest.grant(grantedResources.toArray(new String[0]));else webPermissionRequest.deny();}else webPermissionRequest.deny();webPermissionRequest=null;}if(!pendingNativeCallback.isEmpty()){String callback=pendingNativeCallback;String kind=pendingPermission;pendingNativeCallback="";pendingPermission="";if(ok&&"location".equals(kind))deliverLocation(callback);else if(ok&&"notification".equals(kind)){showNotification(pendingNotificationTitle,pendingNotificationMessage);pendingNotificationTitle="";pendingNotificationMessage="";js(callback,"shown");}else js(callback,ok?"permission-granted":"permission-denied");}}}
+            @Override protected void onActivityResult(int requestCode,int resultCode,Intent data){super.onActivityResult(requestCode,resultCode,data);if(requestCode==REQ_FILE){Uri uri=resultCode==RESULT_OK&&data!=null?data.getData():null;if(fileCallback!=null){fileCallback.onReceiveValue(uri==null?null:new Uri[]{uri});fileCallback=null;}if(!pendingNativeCallback.isEmpty()){js(pendingNativeCallback,uri==null?"cancelled":uri.toString());pendingNativeCallback="";}}}
+            @Override public void onBackPressed(){if(web!=null&&web.canGoBack())web.goBack();else super.onBackPressed();}@Override protected void onDestroy(){if(web!=null){web.removeJavascriptInterface("WyBuildNative");web.destroy();web=null;}super.onDestroy();}
+          }
+          JAVA
+          sed -i "s/PACKAGE_PLACEHOLDER/$PACKAGE_ID/;s/FEATURES_PLACEHOLDER/$FEATURES/" "android-app/app/src/main/java/$(echo "$PACKAGE_ID" | tr . /)/MainActivity.java"
+          mkdir -p android-app/app/src/main/res/values
+          APP_NAME="$APP_NAME" python3 - <<'PYSTR'
+          import html, os
+          name = html.escape(os.environ['APP_NAME'], quote=True)
+          open('android-app/app/src/main/res/values/strings.xml', 'w', encoding='utf-8').write('<?xml version="1.0" encoding="utf-8"?><resources><string name="app_name">' + name + '</string></resources>')
+          PYSTR
+          cat > android-app/app/src/main/assets/www/wybuild-native.js <<'BRIDGE'
+          (() => {
+            const pending = new Map(); let seq = 0;
+            window.addEventListener('wybuild:native', e => { const d=e.detail||{}; const fn=pending.get(d.callback); if(fn){pending.delete(d.callback);fn(d.value);} });
+            const call = (method, ...args) => new Promise(resolve => { const id='wb'+(++seq); pending.set(id,resolve); try { window.WyBuildNative[method](id,...args); } catch(e) { pending.delete(id); resolve('error:'+String(e)); } });
+            window.wybuildNative = Object.freeze({
+              getInfo: () => JSON.parse(window.WyBuildNative.getInfo()),
+              has: feature => window.WyBuildNative.isFeatureEnabled(feature),
+              capabilities: () => { const c=document.createElement('canvas'); let gl=null; try { gl=c.getContext('webgl2')||c.getContext('webgl'); } catch(_) {} return {webgl:!!gl,webgl2:!!(c.getContext('webgl2')),wasm:typeof WebAssembly!=='undefined',webWorkers:typeof Worker!=='undefined',offscreenCanvas:typeof OffscreenCanvas!=='undefined',indexedDB:!!window.indexedDB,webAudio:!!(window.AudioContext||window.webkitAudioContext),audioWorklet:!!(window.AudioWorkletNode),mediaRecorder:typeof MediaRecorder!=='undefined',mediaDevices:!!(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia),webCodecs:typeof VideoEncoder!=='undefined'&&typeof VideoDecoder!=='undefined',webGPU:!!navigator.gpu,gamepad:!!navigator.getGamepads,webMIDI:!!navigator.requestMIDIAccess,touch:('ontouchstart' in window)}; },
+              vibrate: ms => window.WyBuildNative.vibrate(ms||30),
+              share: (title,text,url) => window.WyBuildNative.share(title||'',text||'',url||''),
+              notify: (title,message) => call('notify',title||'',message||''),
+              getLocation: () => call('location'),
+              authenticate: () => call('authenticate')
+            });
+          })();
+          BRIDGE
+          python3 - <<'PYINJECT'
+          from pathlib import Path
+          p=Path('android-app/app/src/main/assets/www/index.html'); s=p.read_text(encoding='utf-8')
+          tag='<script src="wybuild-native.js"></script>'
+          if tag not in s:
+              if '</head>' in s: s=s.replace('</head>',tag+'</head>',1)
+              else: s=tag+s
+          p.write_text(s,encoding='utf-8')
+          PYINJECT
+          echo "PACKAGE_ID=$PACKAGE_ID" >> "$GITHUB_ENV"; echo "VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"; echo "VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"; echo "MIN_SDK=$MIN_SDK" >> "$GITHUB_ENV"
+          echo "KEYSTORE_FILE=$RUNNER_TEMP/wybuild-release.jks" >> "$GITHUB_ENV"; echo "KEYSTORE_PASSWORD=$WB_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"; echo "KEY_ALIAS=$WB_KEY_ALIAS" >> "$GITHUB_ENV"; echo "KEY_PASSWORD=$WB_KEY_PASSWORD" >> "$GITHUB_ENV"
+      - name: Build and verify signed APK and AAB
+        working-directory: android-app
+        run: |
+          set -euo pipefail
+          gradle --no-daemon :app:testReleaseUnitTest :app:lintRelease :app:assembleRelease :app:bundleRelease
+          mkdir -p ../.wybuild-out
+          cp app/build/outputs/apk/release/*.apk ../.wybuild-out/app-release.apk
+          cp app/build/outputs/bundle/release/*.aab ../.wybuild-out/app-release.aab
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose ../.wybuild-out/app-release.apk
+          jarsigner -verify ../.wybuild-out/app-release.aab
+          sha256sum ../.wybuild-out/app-release.apk ../.wybuild-out/app-release.aab > ../.wybuild-out/SHA256SUMS.txt
+      - name: Launch signed APK on Android emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          profile: pixel_6
+          script: |
+            adb install .wybuild-out/app-release.apk
+            adb shell am start -n "$PACKAGE_ID/.MainActivity"
+            sleep 8
+            adb shell dumpsys activity activities | grep -F "$PACKAGE_ID"
+      - name: Upload signed APK
+        uses: actions/upload-artifact@v4
+        with: { name: wb-native-apk, path: .wybuild-out/app-release.apk, if-no-files-found: error, retention-days: 30 }
+      - name: Upload signed AAB
+        uses: actions/upload-artifact@v4
+        with: { name: wb-native-aab, path: .wybuild-out/app-release.aab, if-no-files-found: error, retention-days: 30 }
+      - name: Upload build report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: wb-native-reports, path: .wybuild-out/**, if-no-files-found: ignore, retention-days: 30 }
