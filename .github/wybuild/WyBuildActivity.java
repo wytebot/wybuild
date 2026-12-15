@@ -709,12 +709,6 @@ public class WyBuildActivity extends Activity {
 
         @Override
         public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback callback) {
-            // Same rule as camera/microphone: only the app's own pages may use location, never an embedded or external origin.
-            Uri geoOrigin = origin == null ? null : Uri.parse(origin);
-            if (geoOrigin == null || !"internal".equals(resolve(geoOrigin))) {
-                callback.invoke(origin, false, false);
-                return;
-            }
             if (!declared(Manifest.permission.ACCESS_FINE_LOCATION) && !declared(Manifest.permission.ACCESS_COARSE_LOCATION)) {
                 callback.invoke(origin, false, false);
                 return;
@@ -723,8 +717,6 @@ public class WyBuildActivity extends Activity {
                 callback.invoke(origin, true, false);
                 return;
             }
-            // A newer prompt replaces an unanswered one; answer the old one so the page's request does not hang.
-            if (pendingGeoCallback != null) pendingGeoCallback.invoke(pendingGeoOrigin, false, false);
             pendingGeoCallback = callback;
             pendingGeoOrigin = origin;
             requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION}, REQ_GEO);
