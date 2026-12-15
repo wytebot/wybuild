@@ -106,7 +106,6 @@ test('helper copies are in sync and no stale duplicate trees ship in the reposit
   assert.deepEqual(a.sort(), b.sort());
   for (const f of a) assert.equal(read(`.github/wybuild/${f}`), read(`workflow/wybuild/${f}`), `${f} differs between .github/wybuild and workflow/wybuild`);
   assert.equal(workflows.template.replaceAll('__WYBUILD_APP_URL__', 'https://wybuild-black.vercel.app'), workflows.installed);
-  assert.equal(exists('github'), false, 'a stale "github/" copy (no leading dot) exists; the API ships workflow/ and the repo uses .github/');
-  assert.equal(exists('pothub-main'), false);
-  assert.equal(exists('wybuild-twa.yml'), false, 'a stale root-level wybuild-twa.yml exists; the installable copies are workflow/ (template) and .github/workflows/');
+  const stale = ['github', 'pothub-main', 'wybuild', 'wybuild-twa.yml'].filter((p) => exists(p));
+  assert.deepEqual(stale, [], `stale paths exist in the repository root: ${stale.join(', ')}. Delete them (git rm -r --cached <path> && rm -rf <path>); the API ships workflow/ and the repo uses .github/ - see cleanup-stale-paths.sh`);
 });
