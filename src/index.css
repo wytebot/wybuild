@@ -1,0 +1,335 @@
+@import "tailwindcss";
+
+@font-face { font-family: 'WyBuild Sans'; src: url('/fonts/lato-regular.ttf') format('truetype'); font-weight: 400; font-display: swap; }
+@font-face { font-family: 'WyBuild Sans'; src: url('/fonts/lato-semibold.ttf') format('truetype'); font-weight: 600; font-display: swap; }
+@font-face { font-family: 'WyBuild Sans'; src: url('/fonts/lato-bold.ttf') format('truetype'); font-weight: 700; font-display: swap; }
+@font-face { font-family: 'WyBuild Mono'; src: url('/fonts/dejavu-sans-mono.ttf') format('truetype'); font-weight: 400; font-display: swap; }
+
+@layer base {
+  body {
+    font-family: 'WyBuild Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  }
+
+  code, pre, kbd, samp, .font-mono {
+    font-family: 'WyBuild Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-feature-settings: "tnum" 1;
+  }
+}
+
+/* Custom scrollbars for high-density build terminal logs */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: rgba(15, 23, 42, 0.6);
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.4);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.6);
+}
+
+/* ---- Mobile-first safeguards ---- */
+@layer base {
+  html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; -webkit-tap-highlight-color: transparent; }
+  body { overflow-wrap: anywhere; }
+  /* 16px inputs on phones stop iOS/Android from zooming the page on focus */
+  @media (max-width: 639px) {
+    input, select, textarea { font-size: 16px !important; }
+  }
+  /* long code/log lines wrap instead of forcing sideways scroll of the whole page */
+  pre { white-space: pre-wrap; word-break: break-word; }
+  button, a, [role="button"] { touch-action: manipulation; }
+}
+
+:root { color-scheme: dark; }
+body { background:#030505; }
+/* calm neon-black palette: low luminance, restrained green accents */
+
+
+/* Branded saved-account picker (intentionally not a native browser select). */
+.wy-account-chooser{position:relative;text-align:left;padding:14px;border:1px solid rgba(148,163,184,.19);border-radius:15px;background:linear-gradient(145deg,rgba(52,211,153,.055),transparent 55%),rgba(15,23,42,.72);box-shadow:0 10px 28px rgba(0,0,0,.18)}
+.wy-account-eyebrow{margin:0 0 9px;color:#94a3b8;font-size:10px;font-weight:800;letter-spacing:.12em}
+.wy-account-trigger{display:flex;align-items:center;gap:11px;width:100%;min-height:62px;padding:10px 12px;border:1px solid rgba(148,163,184,.26);border-radius:11px;background:#080d14;color:#f8fafc;text-align:left;cursor:pointer;transition:border-color .16s,background .16s}
+.wy-account-trigger:hover,.wy-account-trigger:focus-visible{border-color:#34d399;background:#0c1718;outline:none}
+.wy-account-avatar{display:grid;place-items:center;flex:0 0 38px;width:38px;height:38px;overflow:hidden;border:1px solid rgba(148,163,184,.25);border-radius:50%;background:linear-gradient(135deg,#164e43,#172b34);color:#a7f3d0}
+.wy-account-avatar img{display:block;width:100%;height:100%;object-fit:cover}
+.wy-account-copy{display:flex;flex:1;min-width:0;flex-direction:column;gap:3px}
+.wy-account-copy strong{overflow:hidden;color:#f1f5f9;font-size:13px;font-weight:700;text-overflow:ellipsis;white-space:nowrap}
+.wy-account-copy small{overflow:hidden;color:#94a3b8;font-size:12px;text-overflow:ellipsis;white-space:nowrap}
+.wy-account-chevron{flex:0 0 auto;color:#94a3b8;transition:transform .16s}.wy-account-chevron.is-open{transform:rotate(180deg)}
+.wy-account-menu{display:grid;gap:4px;max-height:260px;overflow:auto;margin-top:7px;padding:5px;border:1px solid rgba(148,163,184,.24);border-radius:12px;background:#070b11;box-shadow:0 16px 36px rgba(0,0,0,.48);animation:wyAccountIn .13s ease-out}
+.wy-account-option{display:flex;align-items:center;gap:10px;width:100%;padding:9px;border:1px solid transparent;border-radius:9px;background:transparent;color:#f8fafc;text-align:left;cursor:pointer}
+.wy-account-option:hover,.wy-account-option:focus-visible{border-color:rgba(52,211,153,.22);background:rgba(52,211,153,.08);outline:none}
+.wy-account-option.is-selected{border-color:rgba(52,211,153,.3);background:rgba(52,211,153,.1)}
+.wy-account-option .wy-account-avatar{width:34px;height:34px;flex-basis:34px}.wy-account-check{flex:0 0 auto;color:#34d399}
+.wy-account-continue{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;min-height:42px;margin-top:10px;padding:10px 14px;border:1px solid transparent;border-radius:9px;background:#059669;color:white;font-size:13px;font-weight:750;text-decoration:none;transition:background .15s,opacity .15s}
+.wy-account-continue:hover{background:#10b981}.wy-account-continue.is-disabled{opacity:.48;cursor:not-allowed}
+@keyframes wyAccountIn{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:translateY(0)}}
+@media(prefers-reduced-motion:reduce){.wy-account-menu{animation:none}.wy-account-chevron{transition:none}}
+
+
+/* WyBuild scroll quality layer: native-feeling vertical and horizontal scrolling. */
+html {
+  scroll-behavior: smooth;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  scrollbar-gutter: stable;
+}
+body {
+  min-height: 100%;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+}
+/* Make intentional scroll containers smooth on touch devices without stealing gestures. */
+:where(*, *::before, *::after) { -webkit-tap-highlight-color: transparent; }
+:where([class*="overflow-x-auto"], [class*="overflow-x-scroll"], [data-scroll-x], .wy-scroll-x) {
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+  touch-action: pan-x pan-y;
+}
+:where([class*="overflow-y-auto"], [class*="overflow-y-scroll"], [data-scroll-y], .wy-scroll-y) {
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+  touch-action: pan-y;
+}
+/* Keep code and data tables horizontally reachable on narrow screens. */
+pre, .wy-scroll-x, [data-scroll-x] { max-width: 100%; }
+table { max-width: 100%; }
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after { scroll-behavior: auto !important; }
+}
+
+
+/* Android immersive/fullscreen viewport and drawer clipping fixes.
+   Keep the app inside the actually visible WebView area and let the menu itself scroll. */
+html, body, #root { width: 100%; min-width: 0; min-height: 100%; }
+html { height: 100%; }
+body { height: 100%; margin: 0; overflow: hidden; }
+#root { height: 100%; }
+.wybuild-app-shell {
+  height: var(--wybuild-viewport-height, 100dvh);
+  min-height: 0;
+  box-sizing: border-box;
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+}
+.wybuild-app-shell > *, .wybuild-main { min-height: 0; }
+.wybuild-main { overscroll-behavior-y: auto; -webkit-overflow-scrolling: touch; }
+.wybuild-sidebar {
+  height: var(--wybuild-viewport-height, 100dvh);
+  max-height: var(--wybuild-viewport-height, 100dvh);
+  box-sizing: border-box;
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding-left: env(safe-area-inset-left, 0px);
+}
+.wybuild-sidebar-nav {
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  scrollbar-width: thin;
+  padding-bottom: max(12px, env(safe-area-inset-bottom, 0px));
+}
+.wybuild-sidebar-footer { padding-bottom: max(4px, env(safe-area-inset-bottom, 0px)); }
+@media (max-height: 560px) {
+  .wybuild-sidebar-header { height: 52px; min-height: 52px; }
+  .wybuild-sidebar-nav { padding-top: 8px; padding-bottom: 8px; }
+  .wybuild-sidebar-nav button { min-height: 40px; }
+}
+
+
+/* Reliable app-level scrolling in Android System WebView, Capacitor and mobile browsers.
+   Keep the app shell fixed, but give the main content an explicit flex scroll viewport. */
+.wybuild-app-shell {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.wybuild-app-shell > .flex-1,
+.wybuild-app-shell > div.flex-1 {
+  min-width: 0;
+  min-height: 0;
+}
+.wybuild-main {
+  display: block;
+  flex: 1 1 0%;
+  height: 0;
+  min-height: 0;
+  max-height: 100%;
+  overflow-y: auto !important;
+  overflow-x: hidden;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  scrollbar-width: thin;
+}
+.wybuild-main > div {
+  min-width: 0;
+  min-height: min-content;
+}
+.wybuild-main :where(pre, code, table, img, video, canvas) {
+  max-width: 100%;
+}
+@media (max-width: 1023px) {
+  .wybuild-main {
+    padding-bottom: max(12px, env(safe-area-inset-bottom, 0px));
+  }
+}
+
+
+/* Page-level content must participate in the single app scroll viewport. Avoid nested page scroll regions. */
+.wybuild-main > :where(.h-full.overflow-y-auto, .h-screen.overflow-y-auto, .min-h-screen.overflow-y-auto) {
+  height: auto !important;
+  min-height: 100%;
+  max-height: none !important;
+  overflow-y: visible !important;
+  overflow-x: clip;
+}
+.wybuild-main { scroll-padding-block: 12px; }
+.wybuild-main > * { overscroll-behavior-y: auto; }
+
+
+/* Keep global app navigation visible while the main page content scrolls. */
+.wybuild-sticky-header {
+  position: sticky;
+  top: 0;
+  z-index: 50;
+  flex-shrink: 0;
+}
+
+/* Build history is its own bounded list so old builds don't push the current
+   build details far below the fold. The newest/current build remains at top. */
+.wybuild-build-history-list {
+  max-height: min(72dvh, 760px);
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  scrollbar-width: thin;
+}
+@media (max-width: 767px) {
+  .wybuild-build-history-list {
+    max-height: 34dvh;
+    min-height: 112px;
+  }
+}
+
+
+/* Consistent app-styled form controls: avoid the unthemed browser-default select/picker look. */
+select,
+input:not([type="checkbox"]):not([type="radio"]):not([type="file"]),
+textarea {
+  color-scheme: dark;
+  border-radius: 0.55rem;
+}
+select {
+  appearance: none;
+  -webkit-appearance: none;
+  background-color: #070d0b;
+  color: #e2e8f0;
+  border: 1px solid rgba(148, 163, 184, .22);
+  min-height: 2.65rem;
+  padding: .6rem 2.35rem .6rem .8rem;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right .7rem center;
+  background-size: 1rem;
+}
+select:focus,
+input:focus,
+textarea:focus {
+  outline: 2px solid rgba(52, 211, 153, .28);
+  outline-offset: 1px;
+}
+select option {
+  background: #07100d;
+  color: #e2e8f0;
+}
+input[type="file"] {
+  color: #cbd5e1;
+  max-width: 100%;
+}
+
+
+/* ---- WyBuild pickers (Select, ColorField, ComboInput): replace native browser dropdowns/color dialogs ---- */
+.wy-select-trigger{display:flex;align-items:center;justify-content:space-between;gap:.5rem;min-height:2.65rem;text-align:left;cursor:pointer;background-color:#070d0b;color:#e2e8f0;border:1px solid rgba(148,163,184,.22);border-radius:.55rem;padding:.55rem .8rem;transition:border-color .15s,background .15s}
+.wy-select-trigger:hover{border-color:rgba(52,211,153,.4)}
+.wy-select-trigger:focus-visible,.wy-select-trigger[aria-expanded="true"]{outline:2px solid rgba(52,211,153,.28);outline-offset:1px;border-color:rgba(52,211,153,.6)}
+.wy-select-trigger:disabled{opacity:.5;cursor:not-allowed}
+.wy-select-value{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wy-select-value.is-placeholder{color:#64748b}
+.wy-select-chevron{flex:0 0 auto;width:1rem;height:1rem;color:#94a3b8;transition:transform .16s}.wy-select-chevron.is-open{transform:rotate(180deg)}
+.wy-select-proxy{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none;margin:0;padding:0;border:0}
+.wy-sheet-root{position:fixed;inset:0;z-index:200;display:flex;align-items:flex-end;justify-content:center}
+.wy-sheet-backdrop{position:absolute;inset:0;background:rgba(2,6,10,.72);backdrop-filter:blur(2px);animation:wySheetFade .14s ease-out;touch-action:none}
+.wy-sheet-panel{position:relative;display:flex;flex-direction:column;width:100%;max-width:30rem;max-height:min(78dvh,34rem);padding-bottom:env(safe-area-inset-bottom,0px);border:1px solid rgba(148,163,184,.24);border-bottom:0;border-radius:18px 18px 0 0;background:linear-gradient(145deg,rgba(52,211,153,.05),transparent 55%),#070b11;box-shadow:0 -16px 44px rgba(0,0,0,.55);animation:wySheetUp .18s ease-out;outline:none;overscroll-behavior:contain}
+.wy-sheet-grab{align-self:center;width:36px;height:4px;margin:8px 0 2px;border-radius:2px;background:rgba(148,163,184,.3)}
+.wy-sheet-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 14px 8px 16px}
+.wy-sheet-title{overflow:hidden;color:#94a3b8;font-size:11px;font-weight:800;letter-spacing:.12em;text-overflow:ellipsis;text-transform:uppercase;white-space:nowrap}
+.wy-sheet-close{display:grid;place-items:center;width:32px;height:32px;border:1px solid rgba(148,163,184,.2);border-radius:50%;background:transparent;color:#94a3b8;cursor:pointer}
+.wy-sheet-close:hover,.wy-sheet-close:focus-visible{border-color:#34d399;color:#e2e8f0;outline:none}
+.wy-select-search{display:flex;align-items:center;gap:8px;margin:0 12px 8px;padding:0 10px;border:1px solid rgba(148,163,184,.24);border-radius:10px;background:#080d14;color:#64748b}
+.wy-select-search input{flex:1;min-width:0;min-height:40px;border:0 !important;background:transparent !important;color:#f1f5f9;outline:none !important}
+.wy-select-list{display:grid;align-content:start;gap:3px;min-height:0;overflow-y:auto;padding:4px 8px 12px;overscroll-behavior:contain;outline:none}
+.wy-select-option{display:flex;align-items:center;gap:10px;width:100%;min-height:48px;padding:9px 12px;border:1px solid transparent;border-radius:10px;background:transparent;color:#f1f5f9;text-align:left;cursor:pointer}
+.wy-select-option.is-active,.wy-select-option:hover{background:rgba(52,211,153,.08);border-color:rgba(52,211,153,.2)}
+.wy-select-option.is-selected{background:rgba(52,211,153,.12);border-color:rgba(52,211,153,.34)}
+.wy-select-option.is-disabled{opacity:.4;cursor:not-allowed}
+.wy-select-copy{display:flex;flex:1;min-width:0;flex-direction:column;gap:2px}
+.wy-select-label{overflow-wrap:anywhere;font-size:14px;font-weight:600;line-height:1.3}
+.wy-select-copy small{color:#94a3b8;font-size:12px;line-height:1.3}
+.wy-select-radio{display:grid;place-items:center;flex:0 0 20px;width:20px;height:20px;border:2px solid rgba(148,163,184,.4);border-radius:50%;color:#022c22}
+.wy-select-option.is-selected .wy-select-radio{border-color:#34d399;background:#34d399}
+.wy-select-empty{padding:18px;color:#64748b;font-size:13px;text-align:center}
+.wy-color-trigger{display:grid;place-items:center;flex:0 0 3rem;width:3rem;height:2.75rem;padding:5px;border:1px solid rgba(255,255,255,.08);border-radius:.5rem;background:#050707;cursor:pointer}
+.wy-color-trigger span{display:block;width:100%;height:100%;border-radius:.3rem;border:1px solid rgba(255,255,255,.18)}
+.wy-color-trigger:focus-visible{outline:2px solid rgba(52,211,153,.4);outline-offset:1px}
+.wy-color-body{display:grid;gap:14px;padding:6px 16px 16px;overflow-y:auto}
+.wy-color-grid{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:8px}
+.wy-color-swatch{display:grid;place-items:center;aspect-ratio:1;border:2px solid rgba(255,255,255,.14);border-radius:10px;cursor:pointer}
+.wy-color-swatch.is-selected{border-color:#34d399;box-shadow:0 0 0 2px rgba(52,211,153,.35)}
+.wy-color-custom{display:grid;gap:6px;color:#94a3b8;font-size:11px;font-weight:800;letter-spacing:.12em;text-transform:uppercase}
+.wy-color-custom>div{display:flex;align-items:center;gap:8px;text-transform:none;letter-spacing:0}
+.wy-color-custom i{flex:0 0 28px;height:28px;border:1px solid rgba(255,255,255,.2);border-radius:7px}
+.wy-color-custom input{flex:1;min-width:0;min-height:42px;font-family:'WyBuild Mono',ui-monospace,monospace;color:#f1f5f9;background:#080d14;border:1px solid rgba(148,163,184,.24);padding:0 10px}
+.wy-color-custom input[aria-invalid="true"]{border-color:rgba(244,63,94,.6)}
+.wy-color-custom button{min-height:42px;padding:0 16px;border:0;border-radius:9px;background:#059669;color:#fff;font-size:13px;font-weight:700;cursor:pointer}
+.wy-color-custom button:disabled{opacity:.45;cursor:not-allowed}
+.wy-combo{position:relative}
+.wy-combo-list{position:absolute;left:0;right:0;top:calc(100% + 4px);z-index:60;display:grid;gap:3px;max-height:15rem;overflow-y:auto;padding:5px;border:1px solid rgba(148,163,184,.24);border-radius:12px;background:#070b11;box-shadow:0 16px 36px rgba(0,0,0,.48);animation:wyAccountIn .13s ease-out}
+@keyframes wySheetUp{from{opacity:.6;transform:translateY(24px)}to{opacity:1;transform:translateY(0)}}
+@keyframes wySheetFade{from{opacity:0}to{opacity:1}}
+@media (min-width:640px){.wy-sheet-root{align-items:center;padding:24px}.wy-sheet-panel{border-bottom:1px solid rgba(148,163,184,.24);border-radius:18px;animation-name:wySheetFade}.wy-sheet-grab{display:none}}
+@media (prefers-reduced-motion:reduce){.wy-sheet-backdrop,.wy-sheet-panel,.wy-combo-list{animation:none}.wy-select-chevron{transition:none}}
+
+/* Animated first-launch welcome screen. Motion respects the device accessibility setting. */
+.wy-welcome-orb{position:absolute;width:min(72vw,520px);aspect-ratio:1;border-radius:50%;filter:blur(90px);pointer-events:none;opacity:.13;animation:wyOrbDrift 11s ease-in-out infinite alternate}
+.wy-welcome-orb-a{top:-28%;left:-22%;background:#10b981}.wy-welcome-orb-b{right:-28%;bottom:-34%;background:#0e7490;animation-delay:-5s}
+.wy-welcome-mark{animation:wyMarkIn .8s cubic-bezier(.2,.8,.2,1) both}
+.wy-welcome-phrase{animation:wyPhraseIn .45s ease both}
+.wy-welcome-start{animation:wyStartPulse 3s ease-in-out 1.1s infinite}
+@keyframes wyOrbDrift{from{transform:translate3d(-3%,0,0) scale(.92)}to{transform:translate3d(5%,7%,0) scale(1.08)}}
+@keyframes wyMarkIn{from{opacity:0;transform:translateY(14px) scale(.88)}to{opacity:1;transform:translateY(0) scale(1)}}
+@keyframes wyPhraseIn{from{opacity:0;transform:translateY(9px)}to{opacity:1;transform:translateY(0)}}
+@keyframes wyStartPulse{0%,100%{box-shadow:0 12px 42px rgba(16,185,129,.18)}50%{box-shadow:0 12px 54px rgba(16,185,129,.32)}}
+@media(prefers-reduced-motion:reduce){.wy-welcome-orb,.wy-welcome-mark,.wy-welcome-phrase,.wy-welcome-start{animation:none!important}.wy-welcome-start{transition:none}}
