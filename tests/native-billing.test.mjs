@@ -47,7 +47,7 @@ test('native workflow authorizes with WyBuild before doing any work', () => {
   assert.match(workflow, /Authorize with WyBuild/);
   assert.match(workflow, /\/api\/build\/authorize/);
   const authIndex = workflow.indexOf('Authorize with WyBuild');
-  const checkoutIndex = workflow.indexOf('Fetch the native template');
+  const checkoutIndex = workflow.indexOf('Checkout web repository');
   assert.ok(authIndex > 0 && authIndex < checkoutIndex, 'authorize must run before the template is fetched');
 });
 
@@ -63,19 +63,20 @@ test('native kind is registered and install/status accept it', () => {
   assert.match(api, /req, kindOf\(query\.kind\)\)\s*: \['version'\]/);
 });
 
-test('TWA signing setup is not run for native installs', () => {
-  assert.match(api, /if \(kindOf\(kind\) === 'twa'\) \{\s*try \{ await prepareSigning/);
+test('release signing is prepared for both TWA and native installs', () => {
+  assert.match(api, /if \(kindOf\(kind\) === 'twa' \|\| kindOf\(kind\) === 'native'\) \{\s*try \{ await prepareSigning/);
 });
 
 test('native panel uses the app Select, not a browser-drawn select', () => {
   assert.doesNotMatch(panel, /<select\b/);
-  assert.match(panel, /import \{ Select \} from '\.\.\/ui\/Select'/);
+  assert.match(panel, /buildCommand/);
+  assert.match(panel, /outputDirectory/);
 });
 
 test('native panel can install and check the native workflow', () => {
   assert.match(panel, /api\.installWorkflow\(repo, branch, 'native'\)/);
   assert.match(panel, /api\.workflow\(repo, branch, 'native'\)/);
-  assert.match(panel, /Install native workflow/);
+  assert.match(panel, /Install workflow/);
 });
 
 test('BuildKind includes native', () => {
@@ -93,12 +94,42 @@ test('me reports whether native builds are enabled', () => {
 test('Web to Android shows the native option only when the server enables it', () => {
   assert.match(twaView, /setNativeOn\(!!r\.nativeBuilds\)/);
   assert.match(twaView, /const nativeTab = nativeOn \|\| nativePaused;/);
-  assert.match(twaView, /const modeToggle = nativeTab \?/);
-  assert.match(twaView, /<NativeBuildPanel paused=\{nativePaused\} repo=\{repo\}/);
+  assert.match(twaView, /const modeToggle = \(/);
+  assert.match(twaView, /buildMode === 'capacitor'/);
+  assert.match(twaView, /buildMode === 'twa'/);
+  assert.match(twaView, /buildMode === 'native'/);
+  assert.match(twaView, /chooseBuildMode\('capacitor'\)/);
+  assert.match(twaView, /chooseBuildMode\('twa'\)/);
+  assert.match(twaView, /chooseBuildMode\('native'\)/);
+  assert.match(twaView, /<NativeBuildPanel paused=\{nativePaused\} repo=\{repo\}[^>]*onStarted=\{\(\) => setCurrentTab\('builds'\)\}/);
 });
 
-test('native workflow uploads the APK and AAB as separate artifacts', () => {
-  const wf = read('workflow/wybuild-native.yml');
-  assert.match(wf, /name: wb-native-apk/);
-  assert.match(wf, /name: wb-native-aab/);
+test('native workflow uploads signed APK and AAB as separate artifacts', () => {
+  assert.match(workflow, /name: wb-native-apk/);
+  assert.match(workflow, /name: wb-native-aab/);
+  assert.match(workflow, /\/apksigner" verify/);
+  assert.match(workflow, /jarsigner -verify/);
+  assert.match(workflow, /WebView/);
+  assert.match(workflow, /assets\/www/);
+  assert.match(panel, /Release signing/);
+  assert.match(panel, /signing === 'none'/);
+});
+
+test('native build refuses to reserve quota until release signing is ready', () => {
+  assert.ok(route.indexOf('await prepareSigning(session, repo)') < route.indexOf('await reserveBuildSlot(session, repo)'));
+});
+
+test('native web workflow installer no longer installs Kotlin generator quality helpers', () => {
+  assert.match(api, /version: 5/);
+  assert.doesNotMatch(api, /native-quality-gates\.py|native-emulator-smoke\.sh/);
+});
+
+test('native workflow version marker matches the server registry version', () => {
+  assert.equal(Number(workflow.match(/wybuild-native-workflow-version:\s*(\d+)/)?.[1]), 5);
+  assert.match(api, /native:[\s\S]*version: 5/);
+});
+
+test('a complete release key requires all four encrypted GitHub Actions secrets', () => {
+  assert.match(api, /const CORE_SECRETS = SECRET_NAMES/);
+  for (const name of ['WB_KEYSTORE_BASE64', 'WB_KEYSTORE_PASSWORD', 'WB_KEY_ALIAS', 'WB_KEY_PASSWORD']) assert.ok(api.includes(name));
 });

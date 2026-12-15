@@ -43,7 +43,7 @@ const link = async (id) => (await call(`/api/artifact?repo=o/r&id=${id}&extract=
 for (const [id, ext] of [[21, 'apk'], [22, 'aab']]) {
   test(`${ext}: the link serves the bare file without a session`, async () => {
     const { url, filename } = await link(id);
-    assert.ok(filename.endsWith(`-unsigned.${ext}`));
+    assert.ok(filename.endsWith(`-release.${ext}`));
     const u = new URL(url);
     const r = await call(u.pathname + u.search);
     assert.equal(r.status, 200);
