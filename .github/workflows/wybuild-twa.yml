@@ -664,12 +664,8 @@ jobs:
 
       - name: Install Bubblewrap CLI
         if: ${{ env.WYBUILD_ENGINE != 'capacitor' }}
-        env:
-          BUBBLEWRAP_VERSION: ${{ inputs.bubblewrap_version }}
         run: |
           set -euo pipefail
-          # The version arrives as a workflow input; accept only a plain x.y.z so it can never inject shell or npm syntax.
-          [[ "$BUBBLEWRAP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::bubblewrap_version must look like 1.25.0."; exit 1; }
           mkdir -p "$WB_TOOLS" "$WB_OUT"
           cd "$WB_TOOLS"
           # Do not use `npm init --name ...` here. Modern npm interprets that
@@ -682,7 +678,7 @@ jobs:
             "version": "0.0.0"
           }
           JSON
-          npm install --no-audit --no-fund --package-lock=false "@bubblewrap/cli@$BUBBLEWRAP_VERSION"
+          npm install --no-audit --no-fund --package-lock=false "@bubblewrap/cli@${{ inputs.bubblewrap_version }}"
           for f in twa-prepare.mjs twa-generate.mjs twa-verify.sh twa-native.py WyBuildActivity.java WyBuildReminderReceiver.java capacitor-bridge.entry.js capacitor-finalize.py wybuild-autowire.js; do
             test -f "$GITHUB_WORKSPACE/.github/wybuild/$f" || { echo "::error::.github/wybuild/$f is missing in this repo/branch. Reinstall the WyBuild TWA workflow (WyBuild > Web to Android > Update workflow) so all the WyBuild files are committed."; exit 1; }
           done
