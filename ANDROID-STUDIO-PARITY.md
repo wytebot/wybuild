@@ -21,3 +21,7 @@ When `qualityGates` is enabled, WyBuild runs the repository's typecheck/lint scr
 ## Limits
 
 The report is deterministic evidence, not a Play approval. From 31 August 2026, new Play apps and updates must target API 36 or higher; WyBuild blocks APK artifacts below this level. The project must still satisfy Play policy, Data safety, app-content declarations, signing continuity and review. Exact variant/flavor selection, Play App Signing uploads, Play review and physical-device validation remain project-dependent. No signing key or Firebase credential is fabricated.
+
+## Native web-to-APK workflow (v4)
+
+The separate Native Android option builds an existing static web repository, then bundles its production output into a generated Android WebView shell using AndroidX WebKit's secure asset loader. Users do not author Kotlin screens or rewrite their web application. The workflow uses Gradle, JDK 17, Android Gradle Plugin 8.10.1, Gradle 8.11.1 and Android API 36 to run Gradle tests/lint and produce signed APK/AAB artifacts. Server-dependent apps need static export or a hosted workflow such as TWA. This workflow currently does not claim emulator smoke testing or automatic conversion of web UI into native Compose UI. See `NATIVE-ANDROID-RELEASE-PIPELINE.md`.

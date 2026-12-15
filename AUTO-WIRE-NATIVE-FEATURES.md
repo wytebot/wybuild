@@ -21,4 +21,4 @@ Native Firebase sign-in, remote push, Biometric unlock, Incoming Share Target ha
 - `workflow/wybuild-twa.yml` (both copies): adds `nativeFeatures` to `wybuild-runtime-config.js`, appends `.github/wybuild/wybuild-autowire.js` to `wybuild-native-bridge.js` before the existing `node --check`.
 - `api/index.js`: ships `wybuild-autowire.js` to user repos; workflow version 49 so older repos are flagged for **Update workflow**.
 - Diagnostics in the running app: `window.__WYBUILD_AUTOWIRED__` → `{ applied, skipped }` and a `wybuild-autowire-ready` event. Set `window.__WYBUILD_DISABLE_AUTOWIRE__ = true` before the bridge loads to opt out.
-- Capacitor source builds only. Trusted Web Activity and the URL-only shell do not run this layer.
+- Capacitor source builds only. Trusted Web Activity builds and the separate native web-to-APK workflow (wybuild-native.yml) do not run this layer.
